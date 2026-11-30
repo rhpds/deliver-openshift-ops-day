@@ -92,51 +92,51 @@
 
     - name: "Virt | Run virtualization module e2e sequence"
       ansible.builtin.include_tasks: tasks/e2e/virt.yml
-      when: module_enable_virt or module_enable_acm
+      when: module_enable_virt | bool or module_enable_acm | bool
 
     - name: "Gitops | Run GitOps module e2e sequence"
       ansible.builtin.include_tasks: tasks/e2e/gitops.yml
-      when: module_enable_gitops or module_enable_acm
+      when: module_enable_gitops | bool or module_enable_acm | bool
 
     - name: "Devhub | Run Developer Hub module e2e sequence"
       ansible.builtin.include_tasks: tasks/e2e/devhub.yml
-      when: module_enable_devhub
+      when: module_enable_devhub | bool
 
     - name: "Security | Run security module e2e sequence"
       ansible.builtin.include_tasks: tasks/e2e/security.yml
-      when: module_enable_security or module_enable_ztwim or module_enable_vault
+      when: module_enable_security | bool or module_enable_ztwim | bool or module_enable_vault | bool
 
     - name: "Ols | Run OpenShift Lightspeed module e2e sequence"
       ansible.builtin.include_tasks: tasks/e2e/ols.yml
-      when: module_enable_ols
+      when: module_enable_ols | bool
 
     - name: "Acm | Run ACM module e2e sequence"
       ansible.builtin.include_tasks: tasks/e2e/acm.yml
-      when: module_enable_acm
+      when: module_enable_acm | bool
 
     - name: "Vault | Run Vault module e2e sequence"
       ansible.builtin.include_tasks: tasks/e2e/vault.yml
-      when: module_enable_security or module_enable_ztwim or module_enable_vault
+      when: module_enable_security | bool or module_enable_ztwim | bool or module_enable_vault | bool
 
     - name: "Install | Run installation module e2e sequence"
       ansible.builtin.include_tasks: tasks/e2e/install.yml
-      when: module_enable_install
+      when: module_enable_install | bool
 
     - name: "Appmgmt | Run application management module e2e sequence"
       ansible.builtin.include_tasks: tasks/e2e/appmgmt.yml
-      when: module_enable_appmgmt
+      when: module_enable_appmgmt | bool
 
     - name: "Ingress | Run ingress module e2e sequence"
       ansible.builtin.include_tasks: tasks/e2e/ingress.yml
-      when: module_enable_ingress
+      when: module_enable_ingress | bool
 
     - name: "Netsec | Run network security module e2e sequence"
       ansible.builtin.include_tasks: tasks/e2e/netsec.yml
-      when: module_enable_netsec
+      when: module_enable_netsec | bool
 
     - name: "Debugging | Run debugging module e2e sequence"
       ansible.builtin.include_tasks: tasks/e2e/debugging.yml
-      when: module_enable_debugging
+      when: module_enable_debugging | bool
 
     # ldap and oidc have no e2e sequence -- see tasks/ldap.yml and
     # tasks/oidc.yml for why (cluster-wide oauth/cluster singleton, not
@@ -144,11 +144,11 @@
 
     - name: "Observability | Run observability module e2e sequence"
       ansible.builtin.include_tasks: tasks/e2e/observability.yml
-      when: module_enable_observability
+      when: module_enable_observability | bool
 
     - name: "Performance | Run performance tuning module e2e sequence"
       ansible.builtin.include_tasks: tasks/e2e/performance.yml
-      when: module_enable_performance
+      when: module_enable_performance | bool
 
     # -- Report ------------------------------------------------------------
     # Required module checks fail the play on actual errors. Coverage notes
