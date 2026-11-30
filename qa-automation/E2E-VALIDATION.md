@@ -23,6 +23,23 @@ ApprovalPolicy or approves execution/remediation. Cleanup checks ownership and d
 without force-clearing finalizers. Shared alerts-adapter settings and existing
 learner/CVO/alert-origin runs are not modified or deleted.
 
+A transient LLM-backend error (for example a 5xx from the MaaS proxy) fails an
+AgenticRun terminally - the sandbox agent container exits non-zero and the run
+ends in `SandboxFailed` with no agent- or operator-side retry (observed live
+2026-11-18; identical config passed 2026-11-30). The analysis-only test
+therefore retries the whole run, bounded by `qa_agentic_analysis_attempts`
+(default 3 — two transient failure modes were observed live: LLM connection
+errors, and model output not matching the requested schema at roughly 1 run
+in 5 with claude-sonnet-4-6), and each failed attempt first captures
+diagnostics before
+deleting only its own run: the AgenticRun condition **messages** (they carry
+the sandbox container's termination message), the preserved sandbox pod
+(`agentic.openshift.io/preserve-sandbox: "true"` annotation; found via the
+`agentic.openshift.io/run` label) with its container logs, and the agentic
+operator log lines for that run. Successful sandboxes are released normally;
+preservation only affects failed ones, and the sandbox pod is owned by the
+AgenticRun so run deletion still cleans everything up.
+
 ## Isolation and convergence
 
 - Namespace deletion waits query the Namespace API. Authentication, network or
