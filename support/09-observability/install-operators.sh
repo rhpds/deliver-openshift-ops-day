@@ -63,7 +63,6 @@ SUBEOF
 }
 
 oc create namespace openshift-logging 2>/dev/null || true
-oc create namespace openshift-operators-redhat 2>/dev/null || true
 
 if ! oc get operatorgroup -n openshift-logging --no-headers 2>/dev/null | grep -q .; then
   oc apply -f - <<OGEOF
@@ -78,20 +77,41 @@ spec:
 OGEOF
 fi
 
-if ! oc get operatorgroup -n openshift-operators-redhat --no-headers 2>/dev/null | grep -q .; then
-  oc apply -f - <<OGEOF
-apiVersion: operators.coreos.com/v1
-kind: OperatorGroup
-metadata:
-  name: openshift-operators-redhat
-  namespace: openshift-operators-redhat
-spec: {}
-OGEOF
+# NOTE: this script deliberately creates no operator group beyond the
+# openshift-logging one above. When the learner installs the Loki operator
+# through the console first (module step "Install the Logging Operators"),
+# the console defaults to the operator's suggested namespace
+# (openshift-operators-redhat) and creates a namespace plus operator group
+# there itself - that is fine and this script must not fight it. What broke
+# clusters before (observed live 2026-12-01) was NOT that group: it was
+# ensure_live_sub below installing a DUPLICATE cluster-observability-
+# operator alongside the platform-provided one, which lands in
+# InterOperatorGroupOwnerConflict and stalls the wait loop at 4/5. The
+# platform-aware COO skip below is the actual fix.
+
+# Loki may legitimately live in openshift-operators-redhat (console install
+# with defaults) or openshift-operators (this script) - count either.
+loki_installed() {
+  csv_succeeded loki-operator openshift-operators || csv_succeeded loki-operator openshift-operators-redhat
+}
+
+# The COO ships with the platform on OpenShift 5 (installed in its own
+# openshift-cluster-observability-operator namespace with its own operator
+# group). Never install a second copy into openshift-operators - the
+# duplicate lands in InterOperatorGroupOwnerConflict and its Failed CSV
+# stalls the wait loop below at 4/5 forever.
+coo_provided_by_platform() {
+  oc get deployment observability-operator -n openshift-cluster-observability-operator >/dev/null 2>&1
+}
+
+if coo_provided_by_platform; then
+  echo "cluster-observability-operator provided by the platform - skipping install"
+else
+  ensure_live_sub cluster-observability-operator openshift-operators cluster-observability-operator stable
 fi
 
-ensure_snapshot_sub loki-operator      openshift-operators-redhat loki-operator
+loki_installed || ensure_snapshot_sub loki-operator openshift-operators loki-operator
 ensure_snapshot_sub cluster-logging    openshift-logging          cluster-logging
-ensure_live_sub     cluster-observability-operator openshift-operators cluster-observability-operator stable
 ensure_live_sub     tempo-product      openshift-operators        tempo-product      stable
 ensure_live_sub     opentelemetry-product openshift-operators     opentelemetry-product stable
 
@@ -99,9 +119,10 @@ echo "Waiting for all 5 operators (this may take a few minutes)..."
 TIMEOUT=600; ELAPSED=0
 while [ $ELAPSED -lt $TIMEOUT ]; do
   READY=0
-  csv_succeeded loki-operator                  openshift-operators-redhat && READY=$((READY+1))
+  loki_installed                                            && READY=$((READY+1))
   csv_succeeded cluster-logging                openshift-logging          && READY=$((READY+1))
-  csv_succeeded cluster-observability-operator openshift-operators        && READY=$((READY+1))
+  # COO: platform-provided (5.x) or csv-installed (either counts as ready)
+  { coo_provided_by_platform || csv_succeeded cluster-observability-operator openshift-operators; } && READY=$((READY+1))
   csv_succeeded tempo-operator                 openshift-operators        && READY=$((READY+1))
   csv_succeeded opentelemetry-operator         openshift-operators        && READY=$((READY+1))
   echo "  ${READY}/5 operators ready"

@@ -261,25 +261,13 @@ Each layer is managed by a separate operator, so you can upgrade or troubleshoot
 
 === Install the Logging Operators
 
-Three operators are needed. Each one manages a different part of the pipeline. First, create the required namespaces and operator groups:
+Three operators are needed. Each one manages a different part of the pipeline. First, create the namespace and operator group for the logging operator:
 
 [source,bash,role="execute"]
 ----
-oc create namespace openshift-operators-redhat 2>/dev/null || true
 oc create namespace openshift-logging 2>/dev/null || true
 
 # Create OperatorGroups only if they don't already exist
-if ! oc get operatorgroup -n openshift-operators-redhat --no-headers 2>/dev/null | grep -q .; then
-  cat <<EOF | oc apply -f -
-apiVersion: operators.coreos.com/v1
-kind: OperatorGroup
-metadata:
-  name: openshift-operators-redhat
-  namespace: openshift-operators-redhat
-spec: {}
-EOF
-fi
-
 if ! oc get operatorgroup -n openshift-logging --no-headers 2>/dev/null | grep -q .; then
   cat <<EOF | oc apply -f -
 apiVersion: operators.coreos.com/v1
@@ -293,6 +281,8 @@ spec:
 EOF
 fi
 ----
+
+NOTE: Depending on the console's install defaults, the Loki operator may land in `openshift-operators-redhat` (its suggested namespace) or `openshift-operators` - either works, and the install script and verify step accept both. The remaining operators are installed by the script into `openshift-operators` and `openshift-logging`.
 
 Install the Loki Operator from the Software Catalog - this is the same process for any operator in OperatorHub.
 
@@ -332,10 +322,12 @@ Verify all operators are installed:
 
 [source,bash,role="execute"]
 ----
-oc get csv -n openshift-operators-redhat --no-headers | grep -i loki && \
-oc get csv -n openshift-logging --no-headers | grep -i logging && \
+oc get csv -n openshift-operators-redhat --no-headers | grep -i loki || oc get csv -n openshift-operators --no-headers | grep -i loki
+oc get csv -n openshift-logging --no-headers | grep -i logging
 oc get csv -n openshift-operators --no-headers | grep -iE 'tempo|opentelemetry|observability'
 ----
+
+NOTE: Depending on the console defaults at install time, the Loki operator may land in `openshift-operators-redhat` (the operator's suggested namespace) or `openshift-operators` - either is fine, which is why the first command checks both. The Cluster Observability Operator already runs on the platform in its own namespace, so nothing here installs a second copy.
 
 === Configure Log Storage (Loki + S3)
 
