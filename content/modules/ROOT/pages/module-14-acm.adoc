@@ -27,6 +27,29 @@ When you control your clusters-from setup to daily operations-you decide where y
 
 Red Hat Advanced Cluster Management (RHACM) serves as the centralized control plane of your cloud environment for managing your entire fleet of OpenShift clusters. It provides a single point of authority and unified interface for cluster lifecycle management, virtual machine management, policy enforcement, application deployment, and observability across multiple environments.
 
+If you completed the *OpenID Connect (OIDC) Authentication* module earlier, that module temporarily disabled the ACM **Fleet Management** perspective (and its cleanup deliberately did not re-enable it, to avoid restarting the console right after the OAuth changes). Restore it now - the console will restart once as it picks up the change, then settle:
+
+[source,bash,role="execute"]
+----
+if [ -f /tmp/.oidc-orig-perspectives.json ]; then
+  echo "Re-enabling the ACM Fleet-management console perspective..."
+  PATCH=$(python3 -c '
+import json
+with open("/tmp/.oidc-orig-perspectives.json") as f:
+    perspectives = json.load(f)
+print(json.dumps({"spec": {"customization": {"perspectives": perspectives}}}))
+')
+  oc patch consoles.operator.openshift.io cluster --type=merge -p "$PATCH"
+  rm -f /tmp/.oidc-orig-perspectives.json
+  echo "Waiting for the Console to pick up the perspective change..."
+  oc rollout status deployment/console -n openshift-console --timeout=300s
+else
+  echo "Fleet-management perspective was never disabled - nothing to restore"
+fi
+----
+
+NOTE: The console tab will reload when the perspective change lands - that is expected. If the embedded **OCP Console** tab does not refresh on its own, use the reload button next to the tab name.
+
 === Create and Manage Kubernetes Clusters
 
 Red Hat Advanced Cluster Management for Kubernetes (RHACM) simplifies the deployment and management of new OpenShift clusters. Strategies such as IPI and the Assisted Installer are available, but RHACM takes it a step further, allowing you to deploy new clusters with just a few clicks using the cluster creation wizard.

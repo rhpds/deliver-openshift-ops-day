@@ -103,26 +103,16 @@ if oc get namespace openshift-console-user-settings >/dev/null 2>&1; then
   done
 fi
 
-# Restore the acm perspective that configure-oauth-oidc.sh temporarily
-# disabled for developer1's first login - module 14 (ACM) needs it back.
-if [ -f /tmp/.oidc-orig-perspectives.json ]; then
-  echo "Re-enabling the ACM Fleet-management console perspective..."
-  PATCH=$(python3 -c '
-import json
-with open("/tmp/.oidc-orig-perspectives.json") as f:
-    perspectives = json.load(f)
-print(json.dumps({"spec": {"customization": {"perspectives": perspectives}}}))
-')
-  oc patch consoles.operator.openshift.io cluster --type=merge -p "$PATCH"
-  rm -f /tmp/.oidc-orig-perspectives.json
-
-  echo "Waiting for the Console to pick up the perspective change and stabilize..."
-  if ! oc rollout status deployment/console -n openshift-console --timeout=300s; then
-    echo "ERROR: console did not finish rolling out within 300s."
-    echo "Check 'oc get co console' and 'oc get pods -n openshift-console', then re-run this script once it settles."
-    exit 1
-  fi
-fi
+# The acm perspective that configure-oauth-oidc.sh temporarily disabled for
+# developer1's first login is deliberately NOT re-enabled here. Restoring it
+# from cleanup patched the Console CR, which regenerated console-config and
+# rolled the console pods twice - right as the learner logged back in after
+# the OAuth rollout, re-arming the Fleet-management freeze vector at the
+# worst possible moment (observed live 2026-12-01). Module 14 (ACM), which
+# actually needs the Fleet perspective, now re-enables it in its own first
+# step, where the learner arrives with a fresh tab. The saved file is left
+# in place for module 14 to consume; if module 14 is never run (modular
+# workshop), the perspective simply stays disabled, which is harmless.
 
 # "oc rollout status" / "oc get co authentication" only report the state of
 # the Deployments themselves - they say nothing about whether the public
