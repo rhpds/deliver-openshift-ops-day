@@ -9,15 +9,27 @@ ROUTE_HOST="glauth-glauth.$APPS_DOMAIN"
 oc new-project "$NAMESPACE" >/dev/null 2>&1 || oc project "$NAMESPACE" >/dev/null
 
 mkdir -p "$CERT_DIR"
-openssl req -x509 -newkey rsa:2048 -nodes \
-  -keyout "$CERT_DIR/tls.key" -out "$CERT_DIR/tls.crt" -days 365 \
-  -subj "/CN=glauth.$NAMESPACE.svc.cluster.local" \
-  -addext "subjectAltName=DNS:glauth.$NAMESPACE.svc.cluster.local,DNS:glauth,DNS:glauth.$NAMESPACE.svc,DNS:$ROUTE_HOST" \
-  >/dev/null 2>&1
+# Reuse the existing TLS cert on rerun. Regenerating the secret while the
+# glauth pod is running leaves the pod serving the OLD cert from memory;
+# the module's next step then builds the CA ConfigMap from the NEW cert,
+# and every LDAP login fails with x509 "unknown authority" (observed live
+# when the deploy command was run twice). Restarting glauth would also
+# fix it, but reusing the cert means reruns need no pod restart at all.
+if oc get secret glauth-tls -n "$NAMESPACE" >/dev/null 2>&1; then
+  echo "glauth-tls secret already exists - reusing it (rerun-safe)"
+  oc extract secret/glauth-tls -n "$NAMESPACE" \
+    --keys=tls.crt,tls.key --to="$CERT_DIR" --confirm >/dev/null
+else
+  openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout "$CERT_DIR/tls.key" -out "$CERT_DIR/tls.crt" -days 365 \
+    -subj "/CN=glauth.$NAMESPACE.svc.cluster.local" \
+    -addext "subjectAltName=DNS:glauth.$NAMESPACE.svc.cluster.local,DNS:glauth,DNS:glauth.$NAMESPACE.svc,DNS:$ROUTE_HOST" \
+    >/dev/null 2>&1
 
-oc create secret tls glauth-tls \
-  --cert="$CERT_DIR/tls.crt" --key="$CERT_DIR/tls.key" \
-  -n "$NAMESPACE" --dry-run=client -o yaml | oc apply -f -
+  oc create secret tls glauth-tls \
+    --cert="$CERT_DIR/tls.crt" --key="$CERT_DIR/tls.key" \
+    -n "$NAMESPACE" --dry-run=client -o yaml | oc apply -f -
+fi
 
 cat <<'EOF' | oc create configmap glauth-config -n "$NAMESPACE" --dry-run=client -o yaml --from-file=glauth.cfg=/dev/stdin | oc apply -f -
 debug = false
