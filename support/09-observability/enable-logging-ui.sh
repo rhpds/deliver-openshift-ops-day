@@ -13,6 +13,20 @@ set -uo pipefail
 # settle, then log back in only once it says it's safe.
 echo "NOTE: log out of the OCP Console tab before running this script, and do not log back in until it finishes."
 
+# Pre-check: the COO's UIPlugin controller does NOT re-reconcile a UIPlugin
+# after a failed first reconcile - it does not watch LokiStacks. A UIPlugin
+# created before its backend exists stays Degraded forever ("failed to get
+# LokiStack ... not found"), the Logs view stays broken, and re-running this
+# script changes nothing (the CR already exists, so oc apply is a no-op).
+# Observed live 2026-12-01: a UIPlugin created hours before the LokiStack
+# never recovered until manually poked. Refuse to create that situation.
+if ! oc get lokistack logging-loki -n openshift-logging >/dev/null 2>&1; then
+  echo "ERROR: LokiStack logging-loki not found in openshift-logging."
+  echo "Complete the 'Configure Log Storage' step first - a logging UIPlugin"
+  echo "created before its LokiStack exists never recovers on its own."
+  exit 1
+fi
+
 GEN=$(oc get deployment console -n openshift-console -o jsonpath='{.metadata.generation}' 2>/dev/null || echo "")
 
 echo "Applying the Logging UIPlugin..."
@@ -27,6 +41,31 @@ spec:
     lokiStack:
       name: logging-loki
 EOF
+
+# Force a reconcile even when the UIPlugin already existed (self-heal):
+# because the controller never retries a failed first reconcile on its own,
+# an annotation bump is the only reliable way to make re-runs recover a
+# plugin that a previous out-of-order run left Degraded. The annotation is
+# not part of the console plugin registration, so this does not roll the
+# console on an already-healthy plugin.
+oc annotate uiplugin logging --overwrite \
+  observability.ops-day/last-applied="$(date -u +%Y%m%dT%H%M%SZ)" >/dev/null
+
+# Confirm the plugin actually reconciled healthy before touching the
+# console stability wait below (a stale Degraded condition here means the
+# backend vanished between the pre-check and now).
+ELAPSED=0
+until [ "$(oc get uiplugin logging -o jsonpath='{.status.conditions[?(@.type=="Degraded")].status}' 2>/dev/null)" = "False" ]; do
+  sleep 5; ELAPSED=$((ELAPSED+5))
+  if [ $ELAPSED -ge 120 ]; then
+    echo "ERROR: logging UIPlugin did not reconcile healthy within 120s."
+    echo "Check 'oc get uiplugin logging -o yaml' - if it is Degraded with a"
+    echo "'not found' error, the LokiStack is gone; re-run this script after"
+    echo "restoring it."
+    exit 1
+  fi
+done
+echo "Logging UIPlugin is healthy."
 
 echo "Waiting for the console operator to pick up the plugin change..."
 ELAPSED=0

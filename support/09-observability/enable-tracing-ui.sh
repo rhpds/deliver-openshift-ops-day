@@ -20,6 +20,15 @@ spec:
   type: DistributedTracing
 EOF
 
+# Force a reconcile even when the UIPlugin already existed (self-heal):
+# the COO's UIPlugin controller never retries a failed first reconcile on
+# its own, so an annotation bump is the only reliable way to make re-runs
+# recover a plugin an earlier run left Degraded. The annotation is not part
+# of the console plugin registration, so this does not roll the console on
+# an already-healthy plugin.
+oc annotate uiplugin distributed-tracing --overwrite \
+  observability.ops-day/last-applied="$(date -u +%Y%m%dT%H%M%SZ)" >/dev/null
+
 echo "Waiting for the console operator to pick up the plugin change..."
 ELAPSED=0
 until [ "$(oc get deployment console -n openshift-console -o jsonpath='{.metadata.generation}' 2>/dev/null || echo "$GEN")" != "$GEN" ]; do

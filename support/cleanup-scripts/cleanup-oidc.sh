@@ -8,6 +8,37 @@ set -uo pipefail
 
 echo "Cleaning up OIDC resources..."
 
+# Restore the acm perspective that configure-oauth-oidc.sh temporarily
+# disabled for developer1's first login - module 14 (ACM) needs it back.
+# This is done FIRST, before the OAuth revert below, deliberately: patching
+# the Console CR restarts the console deployment, and doing it after the
+# OAuth stability wait (as this script used to) opened a second disruption
+# window right as the attendee was told it was safe to return - the console
+# rolled twice (once from the OAuth change propagating into console-config,
+# once from this patch) and the route-reachability check passed mid-rollout
+# because the console's two replicas keep the route up during a rolling
+# restart. Doing it up front means the console disruption happens inside
+# this script's single wait window, before the OAuth churn, and the final
+# "safe" message is only printed once everything has actually settled.
+if [ -f /tmp/.oidc-orig-perspectives.json ]; then
+  echo "Re-enabling the ACM Fleet-management console perspective (console restarts once, up front)..."
+  PATCH=$(python3 -c '
+import json
+with open("/tmp/.oidc-orig-perspectives.json") as f:
+    perspectives = json.load(f)
+print(json.dumps({"spec": {"customization": {"perspectives": perspectives}}}))
+')
+  oc patch consoles.operator.openshift.io cluster --type=merge -p "$PATCH"
+  rm -f /tmp/.oidc-orig-perspectives.json
+
+  echo "Waiting for the Console to pick up the perspective change and stabilize..."
+  if ! oc rollout status deployment/console -n openshift-console --timeout=300s; then
+    echo "ERROR: console did not finish rolling out within 300s."
+    echo "Check 'oc get co console' and 'oc get pods -n openshift-console', then re-run this script once it settles."
+    exit 1
+  fi
+fi
+
 GEN=$(oc get deployment oauth-openshift -n openshift-authentication -o jsonpath='{.metadata.generation}' 2>/dev/null || echo "")
 
 # Restore OAuth to htpasswd only
@@ -103,27 +134,6 @@ if oc get namespace openshift-console-user-settings >/dev/null 2>&1; then
   done
 fi
 
-# Restore the acm perspective that configure-oauth-oidc.sh temporarily
-# disabled for developer1's first login - module 14 (ACM) needs it back.
-if [ -f /tmp/.oidc-orig-perspectives.json ]; then
-  echo "Re-enabling the ACM Fleet-management console perspective..."
-  PATCH=$(python3 -c '
-import json
-with open("/tmp/.oidc-orig-perspectives.json") as f:
-    perspectives = json.load(f)
-print(json.dumps({"spec": {"customization": {"perspectives": perspectives}}}))
-')
-  oc patch consoles.operator.openshift.io cluster --type=merge -p "$PATCH"
-  rm -f /tmp/.oidc-orig-perspectives.json
-
-  echo "Waiting for the Console to pick up the perspective change and stabilize..."
-  if ! oc rollout status deployment/console -n openshift-console --timeout=300s; then
-    echo "ERROR: console did not finish rolling out within 300s."
-    echo "Check 'oc get co console' and 'oc get pods -n openshift-console', then re-run this script once it settles."
-    exit 1
-  fi
-fi
-
 # "oc rollout status" / "oc get co authentication" only report the state of
 # the Deployments themselves - they say nothing about whether the public
 # oauth and console routes (what a real login/reload actually hits) have
@@ -155,6 +165,36 @@ wait_for_route_reachable() {
 
 OAUTH_HOST=$(oc get route oauth-openshift -n openshift-authentication -o jsonpath='{.spec.host}' 2>/dev/null)
 CONSOLE_HOST=$(oc get route console -n openshift-console -o jsonpath='{.spec.host}' 2>/dev/null)
+
+# Console deployment stability: route reachability alone is not a safe gate -
+# the console's two replicas keep the route serving 200s through a rolling
+# restart, so a login racing a mid-flight rollout hits a pod that is about to
+# die. Require the deployment itself to be settled: observed generation equal
+# to the metadata generation (no pending spec change), ready replicas equal to
+# desired, and both stable for 30 straight seconds. Mirrors the oauth-openshift
+# settle loop above.
+echo "Confirming the console deployment has fully settled..."
+CONSOLE_MAX_WAIT=300; CONSOLE_SETTLE=30; SECONDS=0
+while :; do
+  C_GEN=$(oc get deployment console -n openshift-console -o jsonpath='{.metadata.generation}' 2>/dev/null || echo "")
+  C_OBS=$(oc get deployment console -n openshift-console -o jsonpath='{.status.observedGeneration}' 2>/dev/null || echo "")
+  C_READY=$(oc get deployment console -n openshift-console -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
+  C_DESIRED=$(oc get deployment console -n openshift-console -o jsonpath='{.status.replicas}' 2>/dev/null || echo "0")
+  if [ -n "$C_GEN" ] && [ "$C_GEN" = "$C_OBS" ] && [ "${C_READY:-0}" = "${C_DESIRED:-0}" ] && [ "${C_DESIRED:-0}" -gt 0 ]; then
+    if [ -z "${C_STABLE_SINCE:-}" ]; then C_STABLE_SINCE=$SECONDS; fi
+    if [ $((SECONDS - C_STABLE_SINCE)) -ge "$CONSOLE_SETTLE" ]; then
+      break
+    fi
+  else
+    C_STABLE_SINCE=""
+  fi
+  if [ "$SECONDS" -ge "$CONSOLE_MAX_WAIT" ]; then
+    echo "WARNING: console deployment did not settle within ${CONSOLE_MAX_WAIT}s - continuing, but logging in right now may still hit a transient failure."
+    break
+  fi
+  sleep 5
+done
+
 echo "Confirming the oauth and console routes are actually reachable before declaring it safe to continue..."
 [ -n "$OAUTH_HOST" ] && wait_for_route_reachable "https://${OAUTH_HOST}/healthz" "oauth route"
 [ -n "$CONSOLE_HOST" ] && wait_for_route_reachable "https://${CONSOLE_HOST}/" "console route"
