@@ -8,6 +8,37 @@ set -uo pipefail
 
 echo "Cleaning up OIDC resources..."
 
+# Restore the acm perspective that configure-oauth-oidc.sh temporarily
+# disabled for developer1's first login - module 14 (ACM) needs it back.
+# This is done FIRST, before the OAuth revert below, deliberately: patching
+# the Console CR restarts the console deployment, and doing it after the
+# OAuth stability wait (as this script used to) opened a second disruption
+# window right as the attendee was told it was safe to return - the console
+# rolled twice (once from the OAuth change propagating into console-config,
+# once from this patch) and the route-reachability check passed mid-rollout
+# because the console's two replicas keep the route up during a rolling
+# restart. Doing it up front means the console disruption happens inside
+# this script's single wait window, before the OAuth churn, and the final
+# "safe" message is only printed once everything has actually settled.
+if [ -f /tmp/.oidc-orig-perspectives.json ]; then
+  echo "Re-enabling the ACM Fleet-management console perspective (console restarts once, up front)..."
+  PATCH=$(python3 -c '
+import json
+with open("/tmp/.oidc-orig-perspectives.json") as f:
+    perspectives = json.load(f)
+print(json.dumps({"spec": {"customization": {"perspectives": perspectives}}}))
+')
+  oc patch consoles.operator.openshift.io cluster --type=merge -p "$PATCH"
+  rm -f /tmp/.oidc-orig-perspectives.json
+
+  echo "Waiting for the Console to pick up the perspective change and stabilize..."
+  if ! oc rollout status deployment/console -n openshift-console --timeout=300s; then
+    echo "ERROR: console did not finish rolling out within 300s."
+    echo "Check 'oc get co console' and 'oc get pods -n openshift-console', then re-run this script once it settles."
+    exit 1
+  fi
+fi
+
 GEN=$(oc get deployment oauth-openshift -n openshift-authentication -o jsonpath='{.metadata.generation}' 2>/dev/null || echo "")
 
 # Restore OAuth to htpasswd only
@@ -101,27 +132,6 @@ if oc get namespace openshift-console-user-settings >/dev/null 2>&1; then
   for cm in $(oc get configmap -n openshift-console-user-settings -o name 2>/dev/null | grep '^configmap/user-settings-'); do
     oc patch -n openshift-console-user-settings "$cm" --type=merge -p '{"data":{"console.lastPerspective":"admin"}}' >/dev/null 2>&1 || true
   done
-fi
-
-# Restore the acm perspective that configure-oauth-oidc.sh temporarily
-# disabled for developer1's first login - module 14 (ACM) needs it back.
-if [ -f /tmp/.oidc-orig-perspectives.json ]; then
-  echo "Re-enabling the ACM Fleet-management console perspective..."
-  PATCH=$(python3 -c '
-import json
-with open("/tmp/.oidc-orig-perspectives.json") as f:
-    perspectives = json.load(f)
-print(json.dumps({"spec": {"customization": {"perspectives": perspectives}}}))
-')
-  oc patch consoles.operator.openshift.io cluster --type=merge -p "$PATCH"
-  rm -f /tmp/.oidc-orig-perspectives.json
-
-  echo "Waiting for the Console to pick up the perspective change and stabilize..."
-  if ! oc rollout status deployment/console -n openshift-console --timeout=300s; then
-    echo "ERROR: console did not finish rolling out within 300s."
-    echo "Check 'oc get co console' and 'oc get pods -n openshift-console', then re-run this script once it settles."
-    exit 1
-  fi
 fi
 
 # "oc rollout status" / "oc get co authentication" only report the state of
