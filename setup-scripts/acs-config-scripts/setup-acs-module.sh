@@ -372,6 +372,20 @@ else:
 #   - registered image + indexer crashloop/down -> scanner-v4-indexer
 #   - registered image + indexer still starting -> wait it out
 #   - indexed image + no CVEs matched         -> scanner-v4-matcher
+# A restart intervention invalidates the remaining budget: the rollout
+# wait alone can consume several minutes of wall clock, and the fresh
+# Central then needs time to re-list and re-drain. Give the wait a new
+# window (same cap as progress) whenever a component is restarted.
+bump_hard_cap() {
+  if (( hard_cap < max_cap )); then
+    local new_cap=$(( SECONDS + 300 ))
+    if (( new_cap > max_cap )); then
+      new_cap="${max_cap}"
+    fi
+    hard_cap="${new_cap}"
+  fi
+}
+
 wait_for_demo_scan_data() {
   local host password image_name
   local line stage count last_count=-1 last_progress=0 last_msg=0
@@ -451,16 +465,29 @@ PYEOF
 
     # Progress = new images registered since the last poll. A draining
     # queue is a healthy queue: it buys another waiting window (capped).
-    if [[ "${count}" =~ ^[0-9]+$ ]] && (( count > last_count )); then
-      last_count="${count}"
-      last_progress="${SECONDS}"
-      if (( hard_cap < max_cap )); then
-        local new_cap=$(( SECONDS + 300 ))
-        if (( new_cap > max_cap )); then
-          new_cap="${max_cap}"
-        fi
-        hard_cap="${new_cap}"
+    # A count REGRESSION (fewer images than the last poll) means Central
+    # itself restarted and is re-listing from its database: re-baseline
+    # instead of treating the subsequent re-drain as "no progress"
+    # forever, which burned the whole budget on a phantom stall (the
+    # pre-restart high-water mark can exceed the re-draining count for
+    # the rest of the wait).
+    if [[ "${count}" =~ ^[0-9]+$ ]]; then
+      if (( count < last_count )); then
+        info "Central's registered-image count went backwards (${last_count} -> ${count}) -- Central likely restarted; re-baselining..."
+        last_count="${count}"
+        last_progress="${SECONDS}"
+      elif (( count > last_count )); then
+        last_count="${count}"
+        last_progress="${SECONDS}"
+        bump_hard_cap
       fi
+    fi
+    # A non-answering Central is not a stalled queue: do not accumulate
+    # stall time while the API itself is unavailable (it is usually mid-
+    # restart after the CR patch). The hard cap still bounds the total
+    # wait, and the operator's liveness probe handles a truly dead pod.
+    if [[ "${stage}" == "error" ]]; then
+      last_progress="${SECONDS}"
     fi
     local stalled=$(( SECONDS - last_progress ))
 
@@ -482,7 +509,7 @@ PYEOF
     # progress for stall_secs, and never during the first minute.
     if (( stalled >= stall_secs && SECONDS >= 60 )); then
       case "${stage}" in
-        absent|error)
+        absent)
           if [[ "${intervened_central}" == false ]] \
              && oc rollout status deployment/central -n "${ACS_NS}" --timeout=10s >/dev/null 2>&1; then
             warn "No new images registered for ${stalled}s with the stack up -- restarting Central once to clear a possible reprocessor stall..."
@@ -490,6 +517,7 @@ PYEOF
             oc rollout status deployment/central -n "${ACS_NS}" --timeout=180s >/dev/null 2>&1 || true
             intervened_central=true
             last_progress="${SECONDS}"
+            bump_hard_cap
           fi
           ;;
         registered)
@@ -503,6 +531,7 @@ PYEOF
                 oc rollout status deployment/scanner-v4-indexer -n "${ACS_NS}" --timeout=180s >/dev/null 2>&1 || true
                 intervened_indexer=true
                 last_progress="${SECONDS}"
+                bump_hard_cap
                 ;;
               starting)
                 if [[ "${starting_noted}" == false ]]; then
@@ -525,6 +554,7 @@ PYEOF
             oc rollout status deployment/scanner-v4-matcher -n "${ACS_NS}" --timeout=180s >/dev/null 2>&1 || true
             intervened_matcher=true
             last_progress="${SECONDS}"
+            bump_hard_cap
           fi
           ;;
       esac
