@@ -72,18 +72,11 @@ rhacs_prewarm_prefetch_namespace: default
 # deployment indefinitely.
 rhacs_prewarm_wait_for_matcher: true
 
-# Total bound for the whole wait, from the start of the role's wait
-# phase. The import takes 30-60 minutes from RHACS install; the default
-# covers the full window with margin.
-rhacs_prewarm_matcher_wait_timeout: 3600
+# Total bound for the scan loop. The matcher import takes 30-60 minutes
+# from RHACS install; the default covers the full window with margin.
+rhacs_prewarm_scan_total_timeout: 3600
 
-# Bound for observing that the import is underway at all (the demo
-# workloads deployed moments ago trigger enrichment attempts that fail
-# for exactly as long as the import runs). If no errors appear within
-# this window the import either already finished (an older cluster,
-# where phase 2 confirms instantly) or has not begun - phase 2
-# distinguishes.
-rhacs_prewarm_matcher_start_timeout: 600
-
-# Bound for the demo scans to complete after the nudges fire.
-rhacs_prewarm_scan_confirm_timeout: 600
+# Seconds between scan-request rounds. Requests that arrive while the
+# matcher is still importing are dropped harmlessly, so a short
+# interval is safe; 5 minutes keeps API load negligible.
+rhacs_prewarm_scan_round_interval: 300
