@@ -59,3 +59,31 @@ rhacs_prewarm_prefetch_images:
 
 # Namespace for the prewarm prefetch DaemonSet.
 rhacs_prewarm_prefetch_namespace: default
+
+# Wait for the matcher's one-time vulnerability-database import to finish
+# at deploy time, then request the demo image scans, so the CVE data the
+# module needs exists before the learner opens module 15. Without this,
+# the demo images the prewarm deploys register during the import and
+# their enrichment requests are dropped (not retried) - the module
+# script's matcher-aware wait and nudges then finish the job at module
+# time (minutes, not hours, but visible to the learner). The wait is
+# bounded: on timeout the script path remains as the fallback, which is
+# validated behavior, so a slow or wedged matcher never blocks a
+# deployment indefinitely.
+rhacs_prewarm_wait_for_matcher: true
+
+# Total bound for the whole wait, from the start of the role's wait
+# phase. The import takes 30-60 minutes from RHACS install; the default
+# covers the full window with margin.
+rhacs_prewarm_matcher_wait_timeout: 3600
+
+# Bound for observing that the import is underway at all (the demo
+# workloads deployed moments ago trigger enrichment attempts that fail
+# for exactly as long as the import runs). If no errors appear within
+# this window the import either already finished (an older cluster,
+# where phase 2 confirms instantly) or has not begun - phase 2
+# distinguishes.
+rhacs_prewarm_matcher_start_timeout: 600
+
+# Bound for the demo scans to complete after the nudges fire.
+rhacs_prewarm_scan_confirm_timeout: 600

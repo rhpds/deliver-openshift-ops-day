@@ -386,3 +386,75 @@
       file activity monitoring enabled, securitypolicy applied,
       demo workloads {{ 'deployed' if rhacs_prewarm_deploy_demo_workloads else 'skipped' }}.
       The module 15 setup script will find all of this already in place.
+
+# --- Wait for the matcher import, then complete the demo scans --------------
+# The demo images deployed above registered while the matcher's
+# vulnerability-database import was still running, so their enrichment
+# requests were dropped (Central does not retry them). Waiting here for
+# the import to finish and then re-requesting the scans means the CVE
+# data exists before the learner opens the module. Every bound is a
+# fallback to the module script's validated matcher-aware wait, never a
+# failure.
+
+- name: Get the ACS admin password
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Secret
+    name: acs-password
+    namespace: stackrox
+  register: r_prewarm_acs_secret
+  no_log: true
+  failed_when: r_prewarm_acs_secret.resources | default([]) | length == 0
+
+- name: Find the Central route
+  kubernetes.core.k8s_info:
+    api_version: route.openshift.io/v1
+    kind: Route
+    namespace: stackrox
+  register: r_prewarm_central_routes
+
+- name: Set the Central host fact
+  vars:
+    _prewarm_route_hosts: >-
+      {{ r_prewarm_central_routes.resources | default([])
+         | map(attribute='spec.host') | select('search', 'central') | list }}
+  ansible.builtin.set_fact:
+    _prewarm_central_host: '{{ _prewarm_route_hosts | first }}'
+
+- name: Wait for the matcher vulnerability database import to finish
+  when: rhacs_prewarm_wait_for_matcher | default(true)
+  ansible.builtin.script:
+    cmd: >-
+      matcher_wait.sh
+      {{ rhacs_prewarm_matcher_start_timeout | default(600) }}
+      {{ rhacs_prewarm_matcher_wait_timeout | default(3600) }}
+  register: r_prewarm_matcher_wait
+  changed_when: false
+
+- name: Set matcher wait outcome fact
+  ansible.builtin.set_fact:
+    _prewarm_matcher_loaded: >-
+      {{ (r_prewarm_matcher_wait.stdout | default('timeout') | trim) == 'loaded' }}
+
+- name: Nudge the demo image scans and confirm the sentinel CVE data
+  when:
+    - _prewarm_matcher_loaded
+    - rhacs_prewarm_deploy_demo_workloads
+  environment:
+    PASSWORD: '{{ r_prewarm_acs_secret.resources[0].data.password | b64decode | trim }}'
+    CENTRAL_HOST: '{{ _prewarm_central_host }}'
+    CONFIRM_TIMEOUT: '{{ rhacs_prewarm_scan_confirm_timeout | default(600) }}'
+  ansible.builtin.command:
+    cmd: python3 {{ role_path }}/files/demo_scan_nudge.py
+  register: r_prewarm_scan_confirm
+  no_log: true
+  changed_when: "'NUDGED 0' not in r_prewarm_scan_confirm.stdout"
+  failed_when: false
+
+- name: Report scan completion result
+  ansible.builtin.debug:
+    msg: >-
+      Demo image scans: {{ r_prewarm_scan_confirm.stdout_lines | default(['skipped']) | join(' ') | default('skipped') }}.
+      {{ 'Module 15 will verify on its first poll.'
+         if 'SENTINEL_CONFIRMED' in (r_prewarm_scan_confirm.stdout | default(''))
+         else 'The module script will finish the scans at module time (its validated fallback).' }}
