@@ -984,7 +984,26 @@ main() {
   detect_acs
   configure_lightspeed_risk_enrichment
   if [[ "${mcp_only}" == false ]]; then
-    info "Updating Central and Sensor..."
+    # The securitypolicy is a plain API object - no rollout.
+    apply_fam_policy
+  fi
+  configure_mcp_and_lightspeed
+  if [[ "${mcp_only}" == false ]]; then
+    # Wait for the demo scan data BEFORE touching any CR: the wait runs
+    # on a completely undisturbed stack, so a cold cluster drains as
+    # fast as it can with nothing restarting underneath it.
+    wait_for_demo_scan_data || true
+
+    # The remaining CR changes (the Lightspeed endpoint envVar and file
+    # activity monitoring) restart pods - env vars only take effect at
+    # container start, and any scannerV4 or perNode change makes the
+    # operator re-render parts of the stack. Neither is needed until
+    # later in the module, so apply them now, after the data is verified
+    # and as the last step of the script: fire and forget, with no
+    # rollout waits. The operator converges in the background over the
+    # next few minutes while the learner is reading the module - the
+    # RHACS console tab may blip once.
+    info "Applying final Central and Sensor configuration (the RHACS console tab may blip once in the next few minutes)..."
     local scanner_v4_bump=false
     if oc get deployment scanner-v4-db -n "${ACS_NS}" >/dev/null 2>&1; then
       scanner_v4_bump=true
@@ -995,17 +1014,7 @@ main() {
     # is intentionally left alone; see the comment in patch_stackrox_cr.
     patch_stackrox_cr central "${CENTRAL_NAME}" false "${RISK_ENRICHMENT_ENDPOINT}" "${scanner_v4_bump}"
     patch_stackrox_cr securedcluster "${SECURED_NAME}" true
-    apply_fam_policy
-    # A changed CR rolls Central and the scanner-v4 stack; wait those
-    # rollouts out so the scan wait below starts from a settled stack.
-    # These return immediately when the patches were no-ops.
-    oc rollout status deployment/central -n "${ACS_NS}" --timeout=300s >/dev/null 2>&1 || true
-    oc rollout status deployment/scanner-v4-db -n "${ACS_NS}" --timeout=300s >/dev/null 2>&1 || true
-    oc rollout status deployment/scanner-v4-indexer -n "${ACS_NS}" --timeout=300s >/dev/null 2>&1 || true
-  fi
-  configure_mcp_and_lightspeed
-  if [[ "${mcp_only}" == false ]]; then
-    wait_for_demo_scan_data || true
+    info "Setup complete."
   fi
 }
 
