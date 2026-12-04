@@ -512,13 +512,15 @@ PYEOF
     # bounded, self-resolving condition (see matcher_still_loading): the
     # whole pipeline is backpressured behind it, so progress signals go
     # quiet even though everything is healthy. While it runs, keep the
-    # stall clock reset and raise the cap to cover the import window
-    # instead of timing out just before the data arrives.
+    # stall clock reset and keep renewing the deadline for as long as
+    # the import lasts (the ceiling is raised to cover the import
+    # window) instead of timing out just before the data arrives.
     if [[ "${stage}" != "matched" ]] && matcher_still_loading; then
       last_progress="${SECONDS}"
       if (( max_cap < 3600 )); then
         max_cap=3600
       fi
+      bump_hard_cap
       if (( SECONDS - last_mmsg >= 60 )); then
         last_mmsg="${SECONDS}"
         info "scanner-v4-matcher is still importing its vulnerability database (one-time load on a fresh install) - waiting it out (${SECONDS}s elapsed)..."
