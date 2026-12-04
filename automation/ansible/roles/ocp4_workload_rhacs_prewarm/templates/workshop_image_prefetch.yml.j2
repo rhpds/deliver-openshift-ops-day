@@ -1,0 +1,43 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: workshop-image-prefetch
+  labels:
+    app: workshop-image-prefetch
+spec:
+  selector:
+    matchLabels:
+      app: workshop-image-prefetch
+  # Roll out to every node at once: some workshop images are distroless
+  # and cannot run the sleep command, leaving their container in
+  # CreateContainerError forever. With the default maxUnavailable of 1
+  # that permanently stalls the rollout and the remaining nodes never
+  # pull anything. The pull completes before container start is even
+  # attempted, so readiness is irrelevant to the purpose.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 100%
+  template:
+    metadata:
+      labels:
+        app: workshop-image-prefetch
+    spec:
+      nodeSelector: {}
+      tolerations:
+      - operator: Exists
+      terminationGracePeriodSeconds: 1
+      containers:
+{% for image in rhacs_prewarm_prefetch_images %}
+      - name: prefetch-{{ loop.index }}
+        image: "{{ image }}"
+        imagePullPolicy: IfNotPresent
+        command: ["sleep", "infinity"]
+        resources:
+          requests:
+            cpu: 5m
+            memory: 10Mi
+          limits:
+            cpu: 10m
+            memory: 20Mi
+{% endfor %}

@@ -16,3 +16,46 @@ rhacs_prewarm_demo_applications_dir: /tmp/rhacs-prewarm-demo-applications
 # Namespace the OpenShift Lightspeed operator lives in. The risk
 # enrichment endpoint, RBAC and network policy all target it.
 rhacs_prewarm_lightspeed_namespace: openshift-lightspeed
+
+# Gate the whole prewarm on the ACS module being ordered. The security
+# workload group deploys RHACS whenever any of security/ztwim/vault is
+# selected, but the module 15 configuration and demo workloads only
+# make sense with the ACS module itself.
+rhacs_prewarm_enabled: '{{ module_enable_security | default(true) | bool }}'
+
+# Pre-pull the workshop's module-deployed images onto every node with a
+# DaemonSet, so module pods start from node cache instead of cold
+# registry pulls. Every image the module pages and setup scripts deploy
+# directly, in module order. Operator- and platform-managed images are
+# deliberately excluded: those are pulled by their operators during the
+# deployment anyway. Deliberately absent:
+#   - weather-debug-app:9.9 - the debugging module's intentionally broken
+#     tag (the ImagePullBackOff exercise); it cannot be pulled by design
+#   - docker.io/glauth/glauth - distroless, no shell, cannot run the
+#     DaemonSet's sleep command; ~10 MB, pulls fine at module time
+rhacs_prewarm_prefetch_images:
+- registry.access.redhat.com/ubi9/httpd-24
+- registry.access.redhat.com/ubi9/ubi-minimal
+- registry.access.redhat.com/ubi9/ubi:latest
+- quay.io/openshifttest/hello-openshift:1.2.0
+- quay.io/openshift-workshop-applications/weathernow:latest
+- quay.io/openshift-workshop-applications/weather-debug-app:latest
+- docker.io/nginxinc/nginx-unprivileged:1.27-alpine
+- registry.redhat.io/rhbk/keycloak-rhel9:26.6
+- quay.io/openshift-workshop-applications/mailpit:v1.29.7
+- quay.io/openshift-workshop-applications/stress:1.0.4
+- quay.io/mfoster/log4shell:0.1.0
+- quay.io/mfoster/webgoat:0.1.0
+- quay.io/mfoster/dvwa:0.1.0
+- quay.io/mfoster/apache-struts:0.1.0
+- quay.io/mfoster/emojivoto-web:0.1.0
+- quay.io/mfoster/emojivoto-emoji-svc:0.1.0
+- quay.io/mfoster/emojivoto-voting-svc:0.1.0
+- quay.io/skupper/patient-portal-frontend:latest
+- quay.io/skupper/patient-portal-database
+- quay.io/skupper/patient-portal-payment-processor
+- quay.io/stackrox-io/mcp:latest
+- registry.redhat.io/rhel9/postgresql-16:latest
+
+# Namespace for the prewarm prefetch DaemonSet.
+rhacs_prewarm_prefetch_namespace: default
