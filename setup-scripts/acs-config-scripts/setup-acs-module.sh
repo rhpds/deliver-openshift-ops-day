@@ -138,10 +138,11 @@ patch_stackrox_cr() {
   local name="$2"
   local enable_fam="$3"
   local lightspeed_endpoint="${4:-}"
+  local scanner_v4_bump="${5:-false}"
   local result
   result="$(
     oc get "$kind" "$name" -n "${ACS_NS}" -o json | \
-      ENABLE_FAM="${enable_fam}" LIGHTSPEED_ENDPOINT="${lightspeed_endpoint}" python3 -c '
+      ENABLE_FAM="${enable_fam}" LIGHTSPEED_ENDPOINT="${lightspeed_endpoint}" SCANNER_V4_BUMP="${scanner_v4_bump}" python3 -c '
 import json, os, sys
 doc = json.load(sys.stdin)
 spec = doc.setdefault("spec", {})
@@ -172,6 +173,46 @@ if os.environ.get("ENABLE_FAM") == "true":
     if fam.get("mode") != "Enabled":
         changed = True
     patch["spec"]["perNode"] = {"fileActivityMonitoring": {"mode": "Enabled"}}
+
+if os.environ.get("SCANNER_V4_BUMP") == "true":
+    def to_mi(v):
+        v = str(v or "").strip()
+        if v.endswith("Gi"):
+            return int(float(v[:-2])) * 1024
+        if v.endswith("Mi"):
+            return int(float(v[:-2]))
+        if v.endswith("Ki"):
+            return int(float(v[:-2])) // 1024
+        try:
+            return int(float(v))
+        except ValueError:
+            return 0
+    sv4 = json.loads(json.dumps(spec.get("scannerV4") or {}))
+    sv4_changed = False
+    # scanner-v4-db OOMKills at the default 2Gi while Postgres loads the
+    # CVE database on first connect (peak measured at 3520Mi; 4Gi verified
+    # stable). This is a safety net for clusters deployed before the role
+    # template carried the raised value -- on current clusters it is a
+    # no-op. The indexer is deliberately NOT bumped: its measured peak
+    # during a full cold-cluster drain is ~322Mi against the 2Gi limit,
+    # and any scannerV4 CR change makes the operator re-render the whole
+    # scanner-v4 family, which resets the matcher one-time vulnerability
+    # database import (~30 minutes, blocks all scans). Do not add indexer
+    # resources here.
+    for comp, new_lim, new_req in (("db", "4Gi", "2Gi"),):
+        cur = sv4.get(comp) or {}
+        res = cur.get("resources") or {}
+        lims = dict(res.get("limits") or {})
+        if to_mi(lims.get("memory")) < to_mi(new_lim):
+            cur["resources"] = {
+                "requests": dict(res.get("requests") or {}, memory=new_req),
+                "limits": dict(lims, memory=new_lim),
+            }
+            sv4[comp] = cur
+            sv4_changed = True
+    if sv4_changed:
+        patch["spec"]["scannerV4"] = sv4
+        changed = True
 
 if not changed:
     print("unchanged")
@@ -256,53 +297,245 @@ wait_for_central() {
   return 1
 }
 
-memory_to_mi() {
-  # "2Gi" -> 2048, "512Mi" -> 512, "1048576Ki" -> 1024, bare numbers pass through
-  local v="$1"
-  case "${v}" in
-    *Gi) echo $(( ${v%Gi} * 1024 )) ;;
-    *Mi) echo $(( ${v%Mi} )) ;;
-    *Ki) echo $(( ${v%Ki} / 1024 )) ;;
-    *) echo "${v}" ;;
-  esac
+# Classify the scanner-v4-indexer pods: "healthy" (all containers ready),
+# "starting" (not ready but young and not crash-looping), "crashloop"
+# (restart storm or back-off state), or "down" (not ready and no longer
+# young). The starting/down distinction matters because restarting a pod
+# that is mid-startup discards its progress: on a fresh install the
+# indexer legitimately takes minutes to load its vulnerability
+# definitions, and only crashloop/down pods are worth recycling.
+indexer_pod_state() {
+  oc get pods -n "${ACS_NS}" -l app=scanner-v4-indexer -o json 2>/dev/null | python3 -c '
+import datetime, json, sys
+
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    print("down")
+    raise SystemExit
+
+pods = doc.get("items") or []
+if not pods:
+    print("down")
+    raise SystemExit
+
+now = datetime.datetime.now(datetime.timezone.utc)
+states = []
+for p in pods:
+    statuses = (p.get("status") or {}).get("containerStatuses") or []
+    created = ((p.get("metadata") or {}).get("creationTimestamp") or "")
+    age = 0
+    if created:
+        try:
+            age = (now - datetime.datetime.fromisoformat(created.replace("Z", "+00:00"))).total_seconds()
+        except ValueError:
+            age = 0
+    restarting = any((c.get("restartCount") or 0) >= 2 for c in statuses)
+    backoff = any(((c.get("state") or {}).get("waiting") or {}).get("reason") in
+                  ("CrashLoopBackOff", "ImagePullBackOff", "CreateContainerConfigError")
+                  for c in statuses)
+    ready = bool(statuses) and all(c.get("ready") for c in statuses)
+    if restarting or backoff:
+        states.append("crashloop")
+    elif not ready and age < 300:
+        states.append("starting")
+    elif not ready:
+        states.append("down")
+    else:
+        states.append("healthy")
+
+# One healthy, serving pod is enough for scans to proceed, so healthy
+# wins outright; among bad outcomes crashloop (clearly actionable) beats
+# down beats starting (which means "wait", not "restart").
+if "healthy" in states:
+    print("healthy")
+elif "crashloop" in states:
+    print("crashloop")
+elif "down" in states:
+    print("down")
+else:
+    print("starting")
+'
 }
 
-ensure_scanner_db_resources() {
-  # scanner-v4-db OOMKills at the default 2Gi limit while Postgres loads the
-  # CVE database on first connect. Observed on event clusters: the DB
-  # crashloops for hours, no image scan ever completes, and Central's
-  # reprocessor stops retrying until Central itself is restarted. 4Gi is
-  # verified stable (the DB settles around 500Mi after the initial load).
-  # Idempotent: patches only when the current limit is below 4Gi.
-  local current limit_mi
-  if ! oc get deployment scanner-v4-db -n "${ACS_NS}" >/dev/null 2>&1; then
-    return 0  # scanner v4 not deployed, nothing to size
+# The "Ask Lightspeed about a RHACS finding" section needs CVE data on the
+# log4shell image in Central. /v1/ping going green says nothing about that:
+# Sensor has to register every deployment's images, Central's reprocessor
+# has to ingest them, the indexer has to scan them, and the matcher has to
+# match CVEs -- and each stage can lag minutes on a fresh install.
+#
+# So poll the actual image record (per-image GET: the list endpoint does
+# not include scan data) and report WHICH stage the target image is at.
+# The wait is progress-driven, not deadline-driven: every batch of newly
+# registered images buys more waiting time (up to an absolute cap),
+# because a queue that is visibly draining is healthy and needs patience,
+# not restarts. Component restarts happen only on evidence of a stall in
+# the stage that owns it, and each component is restarted at most once:
+#   - absent image + flat registration queue  -> Central (reprocessor)
+#   - registered image + indexer crashloop/down -> scanner-v4-indexer
+#   - registered image + indexer still starting -> wait it out
+#   - indexed image + no CVEs matched         -> scanner-v4-matcher
+# A restart intervention invalidates the remaining budget: the rollout
+# wait alone can consume several minutes of wall clock, and the fresh
+# Central then needs time to re-list and re-drain. Give the wait a new
+# window (same cap as progress) whenever a component is restarted.
+bump_hard_cap() {
+  if (( hard_cap < max_cap )); then
+    local new_cap=$(( SECONDS + 300 ))
+    if (( new_cap > max_cap )); then
+      new_cap="${max_cap}"
+    fi
+    hard_cap="${new_cap}"
   fi
-  current="$(oc get central "${CENTRAL_NAME}" -n "${ACS_NS}" \
-    -o jsonpath='{.spec.scannerV4.db.resources.limits.memory}' 2>/dev/null || true)"
-  limit_mi="$(memory_to_mi "${current:-0}")"
-  if [[ "${limit_mi}" -ge 4096 ]]; then
+}
+
+# True while the scanner-v4-matcher is still performing its one-time
+# vulnerability-database import. That import takes 30-60 minutes on a
+# fresh install and backpressures the whole pipeline -- enrichment
+# blocks on it, which stalls Sensor message processing, which freezes
+# image registration -- so the registered count can sit flat for most
+# of an hour with everything healthy. Pod readiness says nothing about
+# it (the matcher reports Ready while still importing), so the signal
+# is Central itself: it rejects scans with "the matcher is not
+# initialized" for as long as the import runs.
+matcher_still_loading() {
+  local hits
+  hits="$(oc logs deployment/central -n "${ACS_NS}" --since=3m 2>/dev/null \
+    | grep -c 'the matcher is not initialized')" || return 1
+  [[ "${hits:-0}" -gt 0 ]]
+}
+
+# The demo images the module deploys (deploy_workloads' set). The wait
+# nudges these ahead of the cluster-wide scan backlog: Central's
+# reprocessor drains ~300 images on a fresh install, and without a
+# nudge the demo images sit behind all of them even after the matcher
+# finishes loading. Everything still gets scanned -- the module just
+# stops waiting behind infrastructure it does not use.
+DEMO_IMAGES=(
+  "quay.io/mfoster/apache-struts:0.1.0"
+  "quay.io/mfoster/dvwa:0.1.0"
+  "quay.io/mfoster/emojivoto-emoji-svc:0.1.0"
+  "quay.io/mfoster/emojivoto-voting-svc:0.1.0"
+  "quay.io/mfoster/emojivoto-web:0.1.0"
+  "quay.io/mfoster/log4shell:0.1.0"
+  "quay.io/mfoster/webgoat:0.1.0"
+  "quay.io/skupper/patient-portal-database"
+  "quay.io/skupper/patient-portal-frontend:latest"
+  "quay.io/skupper/patient-portal-payment-processor"
+  "registry.access.redhat.com/ubi9/ubi:latest"
+)
+
+# Fire Central's /v1/images/scan for every demo image that is registered
+# but not scanned yet, once per image per run. This jumps them ahead of
+# the reprocessor backlog. Only useful when the matcher's vulnerability
+# store is initialized -- enrichment requests that fail while it loads
+# are dropped, not retried -- so callers only invoke it at the right
+# moments (matcher already loaded, or the moment its import finishes).
+nudge_demo_images() {
+  local password="$1"
+  local host="$2"
+  local nudged_any=false
+  local img
+  for img in "${DEMO_IMAGES[@]}"; do
+    # once per image per run
+    [[ " ${NUDGED_DEMO:-} " == *" ${img} "* ]] && continue
+    if PASSWORD="${password}" CENTRAL_HOST="${host}" IMAGE_NAME="${img}" python3 - <<'PYEOF'
+import base64, json, os, ssl, sys, urllib.request
+
+password = os.environ["PASSWORD"]
+host = os.environ["CENTRAL_HOST"]
+image_name = os.environ["IMAGE_NAME"]
+try:
+    ctx = ssl._create_unverified_context()
+    auth = base64.b64encode(f"admin:{password}".encode()).decode()
+
+    # Only nudge images Central already knows about and has not scanned.
+    req = urllib.request.Request(
+        f"https://{host}/v1/images?pagination.limit=1000",
+        headers={"Authorization": f"Basic {auth}"})
+    with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
+        images = json.loads(resp.read().decode()).get("images", [])
+    image_id = None
+    for item in images:
+        name = item.get("name")
+        full = name.get("fullName") if isinstance(name, dict) else str(name)
+        if full == image_name or full.startswith(image_name):
+            image_id = item.get("id")
+            break
+    if not image_id:
+        sys.exit(1)  # not registered yet; a later round can retry
+
+    req = urllib.request.Request(
+        f"https://{host}/v1/images/{image_id}",
+        headers={"Authorization": f"Basic {auth}"})
+    with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
+        doc = json.loads(resp.read().decode())
+    if (doc.get("scan") or {}).get("components"):
+        print(f"ALREADY_SCANNED {image_name}")
+        sys.exit(0)
+
+    req = urllib.request.Request(
+        f"https://{host}/v1/images/scan",
+        data=json.dumps({"imageName": image_name, "force": True}).encode(),
+        headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"},
+        method="POST")
+    with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
+        pass
+    print(f"NUDGED {image_name}")
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(1)
+PYEOF
+    then
+      NUDGED_DEMO="${NUDGED_DEMO:-} ${img}"
+      nudged_any=true
+    fi
+  done
+  [[ "${nudged_any}" == true ]] && info "Demo images nudged ahead of the cluster-wide scan backlog."
+  return 0
+}
+
+nudge_target_scan() {
+  # Enrichment requests that fail while the matcher's vulnerability
+  # store is loading are dropped by Central, not retried, so an image
+  # that registered during the import can sit unscanned forever after
+  # the matcher becomes ready. Re-request the scan -- the same call
+  # the timeout fallback documents as the manual workaround, fired at
+  # the moment it becomes useful. Once per run.
+  if [[ "${nudged_scan}" == true ]]; then
     return 0
   fi
-  info "Bumping scanner-v4-db memory limit (${current:-unset} -> 4Gi) so it survives the initial CVE database load..."
-  oc patch central "${CENTRAL_NAME}" -n "${ACS_NS}" --type merge \
-    -p '{"spec":{"scannerV4":{"db":{"resources":{"requests":{"cpu":"500m","memory":"2Gi"},"limits":{"cpu":"1","memory":"4Gi"}}}}}}' >/dev/null
-  oc rollout status deployment/scanner-v4-db -n "${ACS_NS}" --timeout=180s >/dev/null
-  info "scanner-v4-db is running with the raised memory limit."
+  nudged_scan=true
+  info "Re-requesting a scan of ${image_name} via Central's API (enrichments that failed during the matcher import are dropped, not retried)..."
+  PASSWORD="${password}" CENTRAL_HOST="${host}" IMAGE_NAME="${image_name}" python3 - <<'PYEOF' || true
+import base64, json, os, ssl, urllib.request
+
+password = os.environ["PASSWORD"]
+host = os.environ["CENTRAL_HOST"]
+image_name = os.environ["IMAGE_NAME"]
+try:
+    ctx = ssl._create_unverified_context()
+    auth = base64.b64encode(f"admin:{password}".encode()).decode()
+    req = urllib.request.Request(
+        f"https://{host}/v1/images/scan",
+        data=json.dumps({"imageName": image_name, "force": True}).encode(),
+        headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"},
+        method="POST")
+    with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
+        pass
+except Exception:
+    pass  # the poll loop reports whether it worked
+PYEOF
 }
 
 wait_for_demo_scan_data() {
-  # The "Ask Lightspeed about a RHACS finding" section needs CVE data on the
-  # log4shell image in Central. /v1/ping going green says nothing about that:
-  # on a fresh install Sensor reports every deployment in the cluster and
-  # Central's reprocessor has to work through them before the demo images get
-  # their data. If scanner-v4-db crashlooped earlier, the reprocessor also
-  # stops retrying entirely and only a Central restart clears that backlog.
-  # So poll the actual image record (per-image GET: the list endpoint does
-  # not include scan data), restart Central once if there is no progress
-  # after two minutes, and time out with the manual workaround instead of a
-  # false "ready".
-  local host password image_name i central_restarted=false
+  local host password image_name
+  local line stage count last_count=-1 last_progress=0 last_msg=0 last_mmsg=0
+  local nudged_scan=false matcher_was_loading=false demo_nudge_attempted=false NUDGED_DEMO=''
+  local intervened_indexer=false intervened_central=false intervened_matcher=false
+  local starting_noted=false
+  local hard_cap=600 max_cap=1500 stall_secs=120
   image_name="quay.io/mfoster/log4shell:0.1.0"
   password="$(read_admin_password)" \
     || { warn "Could not read the ACS admin password; skipping scan verification for ${image_name}."; return 0; }
@@ -313,9 +546,10 @@ wait_for_demo_scan_data() {
   fi
 
   info "Waiting for CVE data on ${image_name} (needed by the Lightspeed section)."
-  info "This can take a few minutes on the first run while images are scanned for vulnerabilities."
-  for i in $(seq 1 60); do
-    if PASSWORD="${password}" CENTRAL_HOST="${host}" IMAGE_NAME="${image_name}" python3 - <<'PY'
+  info "This can take a few minutes on the first run while Sensor registers deployments and the scanner indexes them."
+  SECONDS=0
+  while (( SECONDS < hard_cap )); do
+    line="$(PASSWORD="${password}" CENTRAL_HOST="${host}" IMAGE_NAME="${image_name}" python3 - <<'PYEOF'
 import base64, json, os, ssl, sys, urllib.request
 
 password = os.environ["PASSWORD"]
@@ -331,6 +565,7 @@ try:
         headers={"Authorization": f"Basic {auth}"})
     with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
         images = json.loads(resp.read().decode()).get("images", [])
+    count = len(images)
 
     image_id = None
     for item in images:
@@ -340,7 +575,8 @@ try:
             image_id = item.get("id")
             break
     if not image_id:
-        sys.exit(1)  # image not registered in Central yet
+        print(f"absent|{count}")
+        sys.exit(0)
 
     req = urllib.request.Request(
         f"https://{host}/v1/images/{image_id}",
@@ -349,33 +585,167 @@ try:
         doc = json.loads(resp.read().decode())
 
     scan = doc.get("scan") or {}
-    cves = [v.get("cve") for c in scan.get("components", []) for v in c.get("vulns", [])]
-    sys.exit(0 if "CVE-2021-44228" in cves else 1)
+    components = scan.get("components") or []
+    cves = [v.get("cve") for c in components for v in (c.get("vulns") or [])]
+    if "CVE-2021-44228" in cves:
+        print(f"matched|{count}")
+    elif components:
+        print(f"indexed|{count}")
+    else:
+        print(f"registered|{count}")
 except Exception:
     # Transient errors (Central restarting, 503s from the route) are
     # expected while the stack settles; just poll again.
-    sys.exit(1)
-PY
-    then
+    print("error|0")
+PYEOF
+)" || line="error|0"
+    stage="${line%%|*}"
+    count="${line#*|}"
+
+    # Once Central is answering: on a warm cluster (matcher already
+    # initialized) nudge the demo images ahead of any remaining backlog
+    # right away. On a cold cluster the matcher-finished transition
+    # below fires the nudge instead, at the moment it can succeed.
+    if [[ "${demo_nudge_attempted}" == false && "${stage}" != "error" && "${stage}" != "matched" ]]; then
+      demo_nudge_attempted=true
+      if ! matcher_still_loading; then
+        nudge_demo_images "${password}" "${host}"
+      fi
+    fi
+
+    if [[ "${stage}" == "matched" ]]; then
       info "Image scan verified: ${image_name} has CVE data (CVE-2021-44228 present)."
       return 0
     fi
 
-    # Two minutes with no result usually means Central's reprocessor has
-    # backed off after earlier failures (e.g. a scanner-v4-db crashloop).
-    # One Central restart clears it -- but only once Central is actually
-    # stable. The CR patches earlier in this script also roll Central, and
-    # restarting again mid-roll just adds delay.
-    if [[ "${i}" -ge 12 && "${central_restarted}" == false ]]; then
-      if oc rollout status deployment/central -n "${ACS_NS}" --timeout=10s >/dev/null 2>&1; then
-        warn "No CVE data after 2 minutes with Central up -- restarting Central once to clear a possible reprocessor backlog..."
-        oc rollout restart deployment/central -n "${ACS_NS}" >/dev/null 2>&1 || true
-        oc rollout status deployment/central -n "${ACS_NS}" --timeout=180s >/dev/null 2>&1 || true
-        central_restarted=true
+    # Progress = new images registered since the last poll. A draining
+    # queue is a healthy queue: it buys another waiting window (capped).
+    # A count REGRESSION (fewer images than the last poll) means Central
+    # itself restarted and is re-listing from its database: re-baseline
+    # instead of treating the subsequent re-drain as "no progress"
+    # forever, which burned the whole budget on a phantom stall (the
+    # pre-restart high-water mark can exceed the re-draining count for
+    # the rest of the wait).
+    if [[ "${count}" =~ ^[0-9]+$ ]]; then
+      if (( count < last_count )); then
+        info "Central's registered-image count went backwards (${last_count} -> ${count}) -- Central likely restarted; re-baselining..."
+        last_count="${count}"
+        last_progress="${SECONDS}"
+      elif (( count > last_count )); then
+        last_count="${count}"
+        last_progress="${SECONDS}"
+        bump_hard_cap
       fi
     fi
-    if (( i % 3 == 0 )); then
-      info "Still waiting for CVE data... ($(( i * 10 ))s elapsed)"
+    # A non-answering Central is not a stalled queue: do not accumulate
+    # stall time while the API itself is unavailable (it is usually mid-
+    # restart after the CR patch). The hard cap still bounds the total
+    # wait, and the operator's liveness probe handles a truly dead pod.
+    if [[ "${stage}" == "error" ]]; then
+      last_progress="${SECONDS}"
+    fi
+    # The matcher one-time vulnerability-database import is a known,
+    # bounded, self-resolving condition (see matcher_still_loading): the
+    # whole pipeline is backpressured behind it, so progress signals go
+    # quiet even though everything is healthy. While it runs, keep the
+    # stall clock reset and keep renewing the deadline for as long as
+    # the import lasts (the ceiling is raised to cover the import
+    # window) instead of timing out just before the data arrives.
+    if [[ "${stage}" != "matched" ]] && matcher_still_loading; then
+      matcher_was_loading=true
+      last_progress="${SECONDS}"
+      if (( max_cap < 3600 )); then
+        max_cap=3600
+      fi
+      bump_hard_cap
+      if (( SECONDS - last_mmsg >= 60 )); then
+        last_mmsg="${SECONDS}"
+        info "scanner-v4-matcher is still importing its vulnerability database (one-time load on a fresh install) - waiting it out (${SECONDS}s elapsed)..."
+      fi
+    elif [[ "${matcher_was_loading}" == true && "${stage}" != "matched" ]]; then
+      # The matcher import just finished. Enrichments that failed while
+      # it ran were dropped, so re-request the demo image scans now --
+      # ahead of the cluster-wide backlog -- rather than hoping a
+      # requeue happens on its own.
+      matcher_was_loading=false
+      nudge_demo_images "${password}" "${host}"
+      nudge_target_scan
+      last_progress="${SECONDS}"
+      bump_hard_cap
+    fi
+    local stalled=$(( SECONDS - last_progress ))
+
+    if (( SECONDS - last_msg >= 30 )); then
+      last_msg="${SECONDS}"
+      case "${stage}" in
+        absent)
+          info "Waiting for Central to register demo images (${count} registered so far, ${SECONDS}s elapsed)..." ;;
+        registered)
+          info "Image registered; waiting for the scanner to index it (${SECONDS}s elapsed)..." ;;
+        indexed)
+          info "Image indexed; waiting for vulnerability matching (${SECONDS}s elapsed)..." ;;
+        *)
+          info "Waiting for the Central API to answer (${SECONDS}s elapsed)..." ;;
+      esac
+    fi
+
+    # Evidence-based intervention: only when the owning stage has made no
+    # progress for stall_secs, and never during the first minute.
+    if (( stalled >= stall_secs && SECONDS >= 60 )); then
+      case "${stage}" in
+        absent)
+          if [[ "${intervened_central}" == false ]] \
+             && oc rollout status deployment/central -n "${ACS_NS}" --timeout=10s >/dev/null 2>&1; then
+            warn "No new images registered for ${stalled}s with the stack up -- restarting Central once to clear a possible reprocessor stall..."
+            oc rollout restart deployment/central -n "${ACS_NS}" >/dev/null 2>&1 || true
+            oc rollout status deployment/central -n "${ACS_NS}" --timeout=180s >/dev/null 2>&1 || true
+            intervened_central=true
+            last_progress="${SECONDS}"
+            bump_hard_cap
+          fi
+          ;;
+        registered)
+          if [[ "${intervened_indexer}" == false ]]; then
+            local idx_state
+            idx_state="$(indexer_pod_state)"
+            case "${idx_state}" in
+              crashloop|down)
+                warn "scanner-v4-indexer is not serving (${idx_state}) -- restarting it (image scans cannot complete while it is down)..."
+                oc rollout restart deployment/scanner-v4-indexer -n "${ACS_NS}" >/dev/null 2>&1 || true
+                oc rollout status deployment/scanner-v4-indexer -n "${ACS_NS}" --timeout=180s >/dev/null 2>&1 || true
+                intervened_indexer=true
+                last_progress="${SECONDS}"
+                bump_hard_cap
+                ;;
+              starting)
+                if [[ "${starting_noted}" == false ]]; then
+                  info "scanner-v4-indexer pods are still starting up; waiting rather than restarting mid-startup..."
+                  starting_noted=true
+                fi
+                ;;
+              *)
+                # Healthy indexer with a registered-but-unindexed image:
+                # the queue should be flowing. If it is not, the most
+                # likely cause is an enrichment that was dropped while
+                # the matcher was still loading -- re-request the scan
+                # once before settling into patience.
+                nudge_target_scan
+                ;;
+            esac
+          fi
+          ;;
+        indexed)
+          if [[ "${intervened_matcher}" == false ]] \
+             && oc rollout status deployment/scanner-v4-matcher -n "${ACS_NS}" --timeout=10s >/dev/null 2>&1; then
+            warn "Image indexed but no CVEs matched for ${stalled}s -- restarting the matcher once..."
+            oc rollout restart deployment/scanner-v4-matcher -n "${ACS_NS}" >/dev/null 2>&1 || true
+            oc rollout status deployment/scanner-v4-matcher -n "${ACS_NS}" --timeout=180s >/dev/null 2>&1 || true
+            intervened_matcher=true
+            last_progress="${SECONDS}"
+            bump_hard_cap
+          fi
+          ;;
+      esac
     fi
     sleep 10
   done
@@ -799,16 +1169,37 @@ main() {
   detect_acs
   configure_lightspeed_risk_enrichment
   if [[ "${mcp_only}" == false ]]; then
-    ensure_scanner_db_resources \
-      || warn "Could not bump scanner-v4-db resources; continuing anyway."
-    info "Updating Central and Sensor..."
-    patch_stackrox_cr central "${CENTRAL_NAME}" false "${RISK_ENRICHMENT_ENDPOINT}"
-    patch_stackrox_cr securedcluster "${SECURED_NAME}" true
+    # The securitypolicy is a plain API object - no rollout.
     apply_fam_policy
   fi
   configure_mcp_and_lightspeed
   if [[ "${mcp_only}" == false ]]; then
+    # Wait for the demo scan data BEFORE touching any CR: the wait runs
+    # on a completely undisturbed stack, so a cold cluster drains as
+    # fast as it can with nothing restarting underneath it.
     wait_for_demo_scan_data || true
+
+    # The remaining CR changes (the Lightspeed endpoint envVar and file
+    # activity monitoring) restart pods - env vars only take effect at
+    # container start, and any scannerV4 or perNode change makes the
+    # operator re-render parts of the stack. Neither is needed until
+    # later in the module, so apply them now, after the data is verified
+    # and as the last step of the script: fire and forget, with no
+    # rollout waits. The operator converges in the background over the
+    # next few minutes while the learner is reading the module - the
+    # RHACS console tab may blip once.
+    info "Applying final Central and Sensor configuration (the RHACS console tab may blip once in the next few minutes)..."
+    local scanner_v4_bump=false
+    if oc get deployment scanner-v4-db -n "${ACS_NS}" >/dev/null 2>&1; then
+      scanner_v4_bump=true
+    fi
+    # All Central CR changes -- envVar and the scanner-v4 db memory safety
+    # net -- go through one patch so the operator reconciles once (or not
+    # at all on a re-run where everything is already in place). The indexer
+    # is intentionally left alone; see the comment in patch_stackrox_cr.
+    patch_stackrox_cr central "${CENTRAL_NAME}" false "${RISK_ENRICHMENT_ENDPOINT}" "${scanner_v4_bump}"
+    patch_stackrox_cr securedcluster "${SECURED_NAME}" true
+    info "Setup complete."
   fi
 }
 
