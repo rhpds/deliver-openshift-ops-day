@@ -389,9 +389,25 @@ bump_hard_cap() {
   fi
 }
 
+# True while the scanner-v4-matcher is still performing its one-time
+# vulnerability-database import. That import takes 30-60 minutes on a
+# fresh install and backpressures the whole pipeline -- enrichment
+# blocks on it, which stalls Sensor message processing, which freezes
+# image registration -- so the registered count can sit flat for most
+# of an hour with everything healthy. Pod readiness says nothing about
+# it (the matcher reports Ready while still importing), so the signal
+# is Central itself: it rejects scans with "the matcher is not
+# initialized" for as long as the import runs.
+matcher_still_loading() {
+  local hits
+  hits="$(oc logs deployment/central -n "${ACS_NS}" --since=3m 2>/dev/null \
+    | grep -c 'the matcher is not initialized')" || return 1
+  [[ "${hits:-0}" -gt 0 ]]
+}
+
 wait_for_demo_scan_data() {
   local host password image_name
-  local line stage count last_count=-1 last_progress=0 last_msg=0
+  local line stage count last_count=-1 last_progress=0 last_msg=0 last_mmsg=0
   local intervened_indexer=false intervened_central=false intervened_matcher=false
   local starting_noted=false
   local hard_cap=600 max_cap=1500 stall_secs=120
@@ -491,6 +507,22 @@ PYEOF
     # wait, and the operator's liveness probe handles a truly dead pod.
     if [[ "${stage}" == "error" ]]; then
       last_progress="${SECONDS}"
+    fi
+    # The matcher one-time vulnerability-database import is a known,
+    # bounded, self-resolving condition (see matcher_still_loading): the
+    # whole pipeline is backpressured behind it, so progress signals go
+    # quiet even though everything is healthy. While it runs, keep the
+    # stall clock reset and raise the cap to cover the import window
+    # instead of timing out just before the data arrives.
+    if [[ "${stage}" != "matched" ]] && matcher_still_loading; then
+      last_progress="${SECONDS}"
+      if (( max_cap < 3600 )); then
+        max_cap=3600
+      fi
+      if (( SECONDS - last_mmsg >= 60 )); then
+        last_mmsg="${SECONDS}"
+        info "scanner-v4-matcher is still importing its vulnerability database (one-time load on a fresh install) - waiting it out (${SECONDS}s elapsed)..."
+      fi
     fi
     local stalled=$(( SECONDS - last_progress ))
 
