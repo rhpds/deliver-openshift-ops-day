@@ -299,12 +299,10 @@ wait_for_demo_scan_data() {
   # their data. If scanner-v4-db crashlooped earlier, the reprocessor also
   # stops retrying entirely and only a Central restart clears that backlog.
   # So poll the actual image record (per-image GET: the list endpoint does
-  # not include scan data), check at two minutes whether the indexer is
-  # even Available (an unavailable scanner-v4-indexer means no scan can
-  # ever complete -- restart it rather than Central), otherwise restart
-  # Central once for the reprocessor, and time out with the manual
-  # workaround instead of a false "ready".
-  local host password image_name i intervention_done=false
+  # not include scan data), restart Central once if there is no progress
+  # after two minutes, and time out with the manual workaround instead of a
+  # false "ready".
+  local host password image_name i central_restarted=false
   image_name="quay.io/mfoster/log4shell:0.1.0"
   password="$(read_admin_password)" \
     || { warn "Could not read the ACS admin password; skipping scan verification for ${image_name}."; return 0; }
@@ -363,36 +361,17 @@ PY
       return 0
     fi
 
-    # Two minutes with no result: intervene once. Check the indexer first:
-    # if scanner-v4-indexer is unavailable (e.g. its pod was killed by a
-    # node disruption and nothing replaced it), no image scan can ever
-    # complete and restarting Central cannot help. Health is measured
-    # directly from replica counts -- observed generation caught up, ready
-    # replicas equal to desired, and at least one replica -- because the
-    # deployment's Available condition lags reality (it still reports True
-    # for a while after the indexer stops serving). Only when the indexer
-    # is healthy is a Central restart the right move (reprocessor backed
-    # off after earlier failures, e.g. a scanner-v4-db crashloop) -- and
-    # even then only once Central is actually stable, because the CR
-    # patches earlier in this script also roll Central and restarting
-    # again mid-roll just adds delay.
-    if [[ "${i}" -ge 12 && "${intervention_done}" == false ]]; then
-      local idx_gen idx_obs idx_ready idx_desired
-      idx_gen="$(oc get deployment scanner-v4-indexer -n "${ACS_NS}" -o jsonpath='{.metadata.generation}' 2>/dev/null || true)"
-      idx_obs="$(oc get deployment scanner-v4-indexer -n "${ACS_NS}" -o jsonpath='{.status.observedGeneration}' 2>/dev/null || true)"
-      idx_ready="$(oc get deployment scanner-v4-indexer -n "${ACS_NS}" -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo 0)"
-      idx_desired="$(oc get deployment scanner-v4-indexer -n "${ACS_NS}" -o jsonpath='{.status.replicas}' 2>/dev/null || echo 0)"
-      if [[ -n "${idx_gen}" && ( "${idx_gen}" != "${idx_obs}" \
-            || "${idx_ready:-0}" != "${idx_desired:-0}" || "${idx_desired:-0}" -eq 0 ) ]]; then
-        warn "scanner-v4-indexer is not serving (ready ${idx_ready:-0}/${idx_desired:-0} replicas) -- restarting it (image scans cannot complete while it is down)..."
-        oc rollout restart deployment/scanner-v4-indexer -n "${ACS_NS}" >/dev/null 2>&1 || true
-        oc rollout status deployment/scanner-v4-indexer -n "${ACS_NS}" --timeout=180s >/dev/null 2>&1 || true
-        intervention_done=true
-      elif oc rollout status deployment/central -n "${ACS_NS}" --timeout=10s >/dev/null 2>&1; then
-        warn "No CVE data after 2 minutes with Central and the indexer up -- restarting Central once to clear a possible reprocessor backlog..."
+    # Two minutes with no result usually means Central's reprocessor has
+    # backed off after earlier failures (e.g. a scanner-v4-db crashloop).
+    # One Central restart clears it -- but only once Central is actually
+    # stable. The CR patches earlier in this script also roll Central, and
+    # restarting again mid-roll just adds delay.
+    if [[ "${i}" -ge 12 && "${central_restarted}" == false ]]; then
+      if oc rollout status deployment/central -n "${ACS_NS}" --timeout=10s >/dev/null 2>&1; then
+        warn "No CVE data after 2 minutes with Central up -- restarting Central once to clear a possible reprocessor backlog..."
         oc rollout restart deployment/central -n "${ACS_NS}" >/dev/null 2>&1 || true
         oc rollout status deployment/central -n "${ACS_NS}" --timeout=180s >/dev/null 2>&1 || true
-        intervention_done=true
+        central_restarted=true
       fi
     fi
     if (( i % 3 == 0 )); then
