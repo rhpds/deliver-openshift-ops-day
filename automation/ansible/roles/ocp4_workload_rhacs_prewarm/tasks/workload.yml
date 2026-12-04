@@ -307,6 +307,24 @@
 
 # --- Demo workloads (so their images are scanned at deploy time) ------------
 
+# --- Workshop image pre-pull ------------------------------------------------
+# Starts the pulls as early in the role as possible: the DaemonSet lands
+# before the manifest applies below, giving the images the rest of the
+# deployment as lead time.
+
+- name: Apply the workshop image prefetch DaemonSet
+  when: rhacs_prewarm_prefetch_images | default([]) | length > 0
+  register: _ops_retry_rhacs_prewarm_0
+  until: >-
+    (_ops_retry_rhacs_prewarm_0 | deliver_openshift_ops_day.automation.ops_permanent_error)
+    or ((_ops_retry_rhacs_prewarm_0 is succeeded))
+  retries: '{{ ops_day_api_retries | default(120) }}'
+  delay: '{{ ops_day_retry_delay | default(10) }}'
+  kubernetes.core.k8s:
+    state: present
+    namespace: '{{ rhacs_prewarm_prefetch_namespace }}'
+    definition: "{{ lookup('template', 'workshop_image_prefetch.yml.j2') | from_yaml }}"
+
 - name: Clone the demo applications repo
   when: rhacs_prewarm_deploy_demo_workloads
   ansible.builtin.git:
