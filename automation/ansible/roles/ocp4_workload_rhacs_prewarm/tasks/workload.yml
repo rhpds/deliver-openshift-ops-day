@@ -1,0 +1,445 @@
+---
+# ==============================================================================
+# Pre-warm the RHACS configuration that module 15's setup script applies
+# ==============================================================================
+# Problem:
+#   The ACS module's setup script applies its configuration on first run:
+#   the Lightspeed risk-enrichment endpoint (an envVar on the Central CR),
+#   file activity monitoring (perNode on the SecuredCluster CR), and the
+#   demo workloads whose images the module needs scanned. The two CR
+#   changes restart pods -- env vars only take effect at container start,
+#   and any perNode change makes the RHACS operator re-render parts of the
+#   stack, including the matcher, whose one-time vulnerability-database
+#   import takes 30-60 minutes and blocks every image scan while it runs.
+#   Live-tested on 2026-12-03: on a cold cluster, the script's own CR
+#   change reset the matcher 40 minutes into its load and turned a healthy
+#   module run into a timeout.
+#
+# Fix:
+#   Apply the same configuration here, at deploy time, while the stack is
+#   converging for the first time. The operator renders the final state
+#   once, the matcher loads its database once (undisturbed, while the
+#   learner is still on modules 1-14), and the demo images are scanned in
+#   the background. When the learner reaches module 15, the setup script's
+#   patch step computes "unchanged" and touches nothing, and its CVE wait
+#   verifies in the time it takes to poll.
+#
+# The module script keeps applying all of this itself as a fallback for
+#   clusters deployed without this role, so nothing here changes the
+#   script's behavior -- it only makes its work a no-op. Keep the two in
+#   sync: setup-scripts/acs-config-scripts/setup-acs-module.sh in this
+#   repo is the reference.
+# ==============================================================================
+
+# --- Locate the RHACS custom resources --------------------------------------
+
+- name: Get Central CR
+  until: >-
+    (r_prewarm_central_cr | deliver_openshift_ops_day.automation.ops_permanent_error)
+    or ((r_prewarm_central_cr | deliver_openshift_ops_day.automation.ops_ready))
+  retries: '{{ ops_day_api_retries | default(120) }}'
+  delay: '{{ ops_day_retry_delay | default(10) }}'
+  kubernetes.core.k8s_info:
+    api_version: platform.stackrox.io/v1alpha1
+    kind: Central
+    namespace: stackrox
+  register: r_prewarm_central_cr
+
+- name: Set Central CR name fact
+  ansible.builtin.set_fact:
+    _prewarm_central_cr_name: "{{ r_prewarm_central_cr.resources[0].metadata.name }}"
+
+- name: Get SecuredCluster CR
+  until: >-
+    (r_prewarm_securedcluster_cr | deliver_openshift_ops_day.automation.ops_permanent_error)
+    or ((r_prewarm_securedcluster_cr | deliver_openshift_ops_day.automation.ops_ready))
+  retries: '{{ ops_day_api_retries | default(120) }}'
+  delay: '{{ ops_day_retry_delay | default(10) }}'
+  kubernetes.core.k8s_info:
+    api_version: platform.stackrox.io/v1alpha1
+    kind: SecuredCluster
+    namespace: stackrox
+  register: r_prewarm_securedcluster_cr
+
+- name: Set SecuredCluster CR name fact
+  ansible.builtin.set_fact:
+    _prewarm_securedcluster_cr_name: "{{ r_prewarm_securedcluster_cr.resources[0].metadata.name }}"
+
+# --- Lightspeed risk enrichment (skipped entirely when OLS is absent) -------
+
+- name: Check whether OpenShift Lightspeed is installed
+  kubernetes.core.k8s_info:
+    api_version: rbac.authorization.k8s.io/v1
+    kind: ClusterRole
+    name: lightspeed-operator-query-access
+  register: r_prewarm_lightspeed_role
+
+- name: Set Lightspeed presence fact
+  ansible.builtin.set_fact:
+    _prewarm_lightspeed_installed: "{{ r_prewarm_lightspeed_role.resources | default([]) | length > 0 }}"
+
+- name: Get lightspeed-app-server service
+  when: _prewarm_lightspeed_installed
+  until: >-
+    (r_prewarm_lightspeed_svc | deliver_openshift_ops_day.automation.ops_permanent_error)
+    or ((r_prewarm_lightspeed_svc | deliver_openshift_ops_day.automation.ops_ready))
+  retries: '{{ ops_day_api_retries | default(120) }}'
+  delay: '{{ ops_day_retry_delay | default(10) }}'
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Service
+    name: lightspeed-app-server
+    namespace: '{{ rhacs_prewarm_lightspeed_namespace }}'
+  register: r_prewarm_lightspeed_svc
+
+# The endpoint prefers the 8443 port and falls back to the first port,
+# mirroring the module script's configure_lightspeed_risk_enrichment.
+- name: Set Lightspeed port fact
+  when: _prewarm_lightspeed_installed
+  vars:
+    _prewarm_ls_ports: '{{ r_prewarm_lightspeed_svc.resources[0].spec.ports | default([]) }}'
+    _prewarm_ls_8443: '{{ _prewarm_ls_ports | selectattr("port", "equalto", 8443) | list }}'
+  ansible.builtin.set_fact:
+    _prewarm_lightspeed_port: >-
+      {{ (_prewarm_ls_8443 | first if _prewarm_ls_8443 | length > 0
+          else (_prewarm_ls_ports | first if _prewarm_ls_ports | length > 0
+          else {"port": 8443})).port }}
+
+- name: Set Lightspeed endpoint fact
+  when: _prewarm_lightspeed_installed
+  ansible.builtin.set_fact:
+    _prewarm_lightspeed_endpoint: >-
+      https://lightspeed-app-server.{{ rhacs_prewarm_lightspeed_namespace }}.svc:{{ _prewarm_lightspeed_port }}
+
+- name: Get Central deployment service account name
+  when: _prewarm_lightspeed_installed
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    name: central
+    namespace: stackrox
+  register: r_prewarm_central_deploy
+
+- name: Set Central service account fact
+  when: _prewarm_lightspeed_installed
+  ansible.builtin.set_fact:
+    _prewarm_central_sa: >-
+      {{ r_prewarm_central_deploy.resources[0].spec.template.spec.serviceAccountName | default('central') }}
+
+- name: Get lightspeed-app-server pod label
+  when: _prewarm_lightspeed_installed
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    name: lightspeed-app-server
+    namespace: '{{ rhacs_prewarm_lightspeed_namespace }}'
+  register: r_prewarm_lightspeed_deploy
+
+- name: Set lightspeed app label fact
+  when: _prewarm_lightspeed_installed
+  ansible.builtin.set_fact:
+    _prewarm_lightspeed_app: >-
+      {{ r_prewarm_lightspeed_deploy.resources[0].spec.selector.matchLabels['app.kubernetes.io/name']
+         | default(r_prewarm_lightspeed_svc.resources[0].spec.selector['app.kubernetes.io/name']
+         | default('lightspeed-app-server')) }}
+
+- name: Bind the Lightspeed query role to Central's service account
+  when: _prewarm_lightspeed_installed
+  register: _ops_retry_rhacs_prewarm_1
+  until: >-
+    (_ops_retry_rhacs_prewarm_1 | deliver_openshift_ops_day.automation.ops_permanent_error)
+    or ((_ops_retry_rhacs_prewarm_1 is succeeded))
+  retries: '{{ ops_day_api_retries | default(120) }}'
+  delay: '{{ ops_day_retry_delay | default(10) }}'
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: central-lightspeed-query-access
+        labels:
+          app.kubernetes.io/part-of: lightspeed-operator
+          app.kubernetes.io/component: rhacs-risk-enrichment
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: lightspeed-operator-query-access
+      subjects:
+        - kind: ServiceAccount
+          name: '{{ _prewarm_central_sa }}'
+          namespace: stackrox
+
+# RHACS 5.0 requires a policy that admits only Central; other clients stay
+# on the network policy the Lightspeed operator already created.
+- name: Admit Central to the Lightspeed app server
+  when: _prewarm_lightspeed_installed
+  register: _ops_retry_rhacs_prewarm_2
+  until: >-
+    (_ops_retry_rhacs_prewarm_2 | deliver_openshift_ops_day.automation.ops_permanent_error)
+    or ((_ops_retry_rhacs_prewarm_2 is succeeded))
+  retries: '{{ ops_day_api_retries | default(120) }}'
+  delay: '{{ ops_day_retry_delay | default(10) }}'
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: allow-rhacs-central-lightspeed
+        namespace: '{{ rhacs_prewarm_lightspeed_namespace }}'
+        labels:
+          app.kubernetes.io/part-of: lightspeed-operator
+          app.kubernetes.io/component: rhacs-risk-enrichment
+      spec:
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/name: '{{ _prewarm_lightspeed_app }}'
+        policyTypes:
+          - Ingress
+        ingress:
+          - from:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: stackrox
+                podSelector:
+                  matchLabels:
+                    app: central
+            ports:
+              - protocol: TCP
+                port: '{{ _prewarm_lightspeed_port }}'
+
+# --- Central CR: Lightspeed endpoint envVar (only when it would change) ------
+
+- name: Compute Central envVars with the Lightspeed endpoint
+  when: _prewarm_lightspeed_installed
+  ansible.builtin.set_fact:
+    _prewarm_central_envvars: >-
+      {{ r_prewarm_central_cr.resources[0].spec.customize.envVars | default([])
+         | selectattr('name', 'ne', 'ROX_LIGHTSPEED_ENDPOINT') | list
+         + [{'name': 'ROX_LIGHTSPEED_ENDPOINT', 'value': _prewarm_lightspeed_endpoint}] }}
+
+- name: Set the Lightspeed endpoint envVar on Central
+  when: >-
+    _prewarm_lightspeed_installed
+    and (r_prewarm_central_cr.resources[0].spec.customize.envVars | default([]) | to_json)
+        != (_prewarm_central_envvars | to_json)
+  register: _ops_retry_rhacs_prewarm_3
+  until: >-
+    (_ops_retry_rhacs_prewarm_3 | deliver_openshift_ops_day.automation.ops_permanent_error)
+    or ((_ops_retry_rhacs_prewarm_3 is succeeded))
+  retries: '{{ ops_day_api_retries | default(120) }}'
+  delay: '{{ ops_day_retry_delay | default(10) }}'
+  kubernetes.core.k8s:
+    state: patched
+    api_version: platform.stackrox.io/v1alpha1
+    kind: Central
+    name: '{{ _prewarm_central_cr_name }}'
+    namespace: stackrox
+    definition:
+      spec:
+        customize:
+          envVars: '{{ _prewarm_central_envvars }}'
+
+# --- SecuredCluster CR: file activity monitoring (only when disabled) --------
+
+- name: Enable file activity monitoring
+  when: >-
+    (r_prewarm_securedcluster_cr.resources[0].spec.perNode.fileActivityMonitoring.mode | default(''))
+    != 'Enabled'
+  register: _ops_retry_rhacs_prewarm_4
+  until: >-
+    (_ops_retry_rhacs_prewarm_4 | deliver_openshift_ops_day.automation.ops_permanent_error)
+    or ((_ops_retry_rhacs_prewarm_4 is succeeded))
+  retries: '{{ ops_day_api_retries | default(120) }}'
+  delay: '{{ ops_day_retry_delay | default(10) }}'
+  kubernetes.core.k8s:
+    state: patched
+    api_version: platform.stackrox.io/v1alpha1
+    kind: SecuredCluster
+    name: '{{ _prewarm_securedcluster_cr_name }}'
+    namespace: stackrox
+    definition:
+      spec:
+        perNode:
+          fileActivityMonitoring:
+            mode: Enabled
+
+# --- The module's securitypolicy (plain API object, no rollout) -------------
+
+- name: Apply the deployment file activity securitypolicy
+  register: _ops_retry_rhacs_prewarm_5
+  until: >-
+    (_ops_retry_rhacs_prewarm_5 | deliver_openshift_ops_day.automation.ops_permanent_error)
+    or ((_ops_retry_rhacs_prewarm_5 is succeeded))
+  retries: '{{ ops_day_api_retries | default(120) }}'
+  delay: '{{ ops_day_retry_delay | default(10) }}'
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: config.stackrox.io/v1alpha1
+      kind: SecurityPolicy
+      metadata:
+        name: deployment-file-activity
+        namespace: stackrox
+      spec:
+        policyName: Deployment File Activity
+        categories:
+          - File Activity Monitoring
+        lifecycleStages:
+          - RUNTIME
+        eventSource: DEPLOYMENT_EVENT
+        exclusions:
+          - deployment:
+              scope:
+                namespace: openshift-.*
+        severity: LOW_SEVERITY
+        policySections:
+          - sectionName: Rule 1
+            policyGroups:
+              - fieldName: File Path
+                booleanOperator: OR
+                values:
+                  - value: /etc/**/*
+        criteriaLocked: false
+        mitreVectorsLocked: false
+        isDefault: false
+
+# --- Demo workloads (so their images are scanned at deploy time) ------------
+
+# --- Workshop image pre-pull ------------------------------------------------
+# Starts the pulls as early in the role as possible: the DaemonSet lands
+# before the manifest applies below, giving the images the rest of the
+# deployment as lead time.
+
+- name: Apply the workshop image prefetch DaemonSet
+  when: rhacs_prewarm_prefetch_images | default([]) | length > 0
+  register: _ops_retry_rhacs_prewarm_0
+  until: >-
+    (_ops_retry_rhacs_prewarm_0 | deliver_openshift_ops_day.automation.ops_permanent_error)
+    or ((_ops_retry_rhacs_prewarm_0 is succeeded))
+  retries: '{{ ops_day_api_retries | default(120) }}'
+  delay: '{{ ops_day_retry_delay | default(10) }}'
+  kubernetes.core.k8s:
+    state: present
+    namespace: '{{ rhacs_prewarm_prefetch_namespace }}'
+    definition: "{{ lookup('template', 'workshop_image_prefetch.yml.j2') | from_yaml }}"
+
+- name: Clone the demo applications repo
+  when: rhacs_prewarm_deploy_demo_workloads
+  ansible.builtin.git:
+    repo: '{{ rhacs_prewarm_demo_applications_repo }}'
+    dest: '{{ rhacs_prewarm_demo_applications_dir }}'
+    depth: 1
+    force: true
+
+# Same manifest set the module script's deploy_workloads applies, in the
+# same order. oc apply is idempotent, so a later module run reports
+# "unchanged" for all of these. Namespace manifests are single files
+# (no --recursive); the rest are directories.
+- name: Apply demo namespace manifests
+  when: rhacs_prewarm_deploy_demo_workloads
+  loop:
+    - k8s-deployment-manifests/-namespaces/namespace-emojivoto.yaml
+    - k8s-deployment-manifests/-namespaces/namespace-apache-struts.yaml
+    - k8s-deployment-manifests/-namespaces/namespace-dvwa.yaml
+    - k8s-deployment-manifests/-namespaces/namespace-log4shell.yaml
+    - k8s-deployment-manifests/-namespaces/namespace-webgoat.yaml
+    - k8s-deployment-manifests/-namespaces/namespace-patient-portal.yaml
+  loop_control:
+    label: '{{ item }}'
+  ansible.builtin.command:
+    argv:
+      - oc
+      - apply
+      - -f
+      - '{{ rhacs_prewarm_demo_applications_dir }}/{{ item }}'
+  register: r_prewarm_apply_ns
+  changed_when: "'error' not in (r_prewarm_apply_ns.stderr | default('')) and 'unchanged' not in (r_prewarm_apply_ns.stdout | default(''))"
+
+- name: Apply demo workload directories
+  when: rhacs_prewarm_deploy_demo_workloads
+  loop:
+    - k8s-deployment-manifests/emojivoto
+    - k8s-deployment-manifests/apache-struts
+    - k8s-deployment-manifests/dvwa
+    - k8s-deployment-manifests/log4shell
+    - k8s-deployment-manifests/webgoat
+    - k8s-deployment-manifests/acs-fam-demo
+    - skupper-demo
+  loop_control:
+    label: '{{ item }}'
+  ansible.builtin.command:
+    argv:
+      - oc
+      - apply
+      - -f
+      - '{{ rhacs_prewarm_demo_applications_dir }}/{{ item }}'
+      - --recursive
+  register: r_prewarm_apply_dirs
+  changed_when: "'error' not in (r_prewarm_apply_dirs.stderr | default('')) and 'unchanged' not in (r_prewarm_apply_dirs.stdout | default(''))"
+
+- name: Report result
+  ansible.builtin.debug:
+    msg: >-
+      RHACS pre-warmed: risk enrichment {{ 'configured' if _prewarm_lightspeed_installed else 'skipped (no Lightspeed)' }},
+      file activity monitoring enabled, securitypolicy applied,
+      demo workloads {{ 'deployed' if rhacs_prewarm_deploy_demo_workloads else 'skipped' }}.
+      The module 15 setup script will find all of this already in place.
+
+# --- Complete the demo image scans ------------------------------------------
+# The demo images deployed above register while the matcher's one-time
+# vulnerability-database import may still be running, and enrichment
+# requests that arrive during the import are dropped. Rather than
+# detect when the import finishes, the nudge script simply re-requests
+# the scans on a timer until they stick: requests during the import are
+# dropped harmlessly and the first round after it completes finishes
+# the job. The loop is bounded; on timeout the module script's
+# validated matcher-aware wait remains as the fallback.
+
+- name: Get the ACS admin password
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Secret
+    name: acs-password
+    namespace: stackrox
+  register: r_prewarm_acs_secret
+  no_log: true
+  failed_when: r_prewarm_acs_secret.resources | default([]) | length == 0
+
+- name: Find the Central route
+  kubernetes.core.k8s_info:
+    api_version: route.openshift.io/v1
+    kind: Route
+    namespace: stackrox
+  register: r_prewarm_central_routes
+
+- name: Set the Central host fact
+  vars:
+    _prewarm_route_hosts: >-
+      {{ r_prewarm_central_routes.resources | default([])
+         | map(attribute='spec.host') | select('search', 'central') | list }}
+  ansible.builtin.set_fact:
+    _prewarm_central_host: '{{ _prewarm_route_hosts | first }}'
+
+- name: Re-request the demo image scans until the sentinel CVE data is confirmed
+  when: rhacs_prewarm_deploy_demo_workloads
+  environment:
+    PASSWORD: '{{ r_prewarm_acs_secret.resources[0].data.password | b64decode | trim }}'
+    CENTRAL_HOST: '{{ _prewarm_central_host }}'
+    TOTAL_TIMEOUT: '{{ rhacs_prewarm_scan_total_timeout | default(3600) }}'
+    ROUND_INTERVAL: '{{ rhacs_prewarm_scan_round_interval | default(300) }}'
+  ansible.builtin.command:
+    cmd: python3 {{ role_path }}/files/demo_scan_nudge.py
+  register: r_prewarm_scan_confirm
+  no_log: true
+  changed_when: "'nudged=0,' not in r_prewarm_scan_confirm.stdout"
+  failed_when: false
+
+- name: Report scan completion result
+  ansible.builtin.debug:
+    msg: >-
+      Demo image scans: {{ r_prewarm_scan_confirm.stdout_lines | default(['skipped']) | join(' ') | default('skipped') }}.
+      {{ 'Module 15 will verify on its first poll.'
+         if 'SENTINEL_CONFIRMED' in (r_prewarm_scan_confirm.stdout | default(''))
+         else 'The module script will finish the scans at module time (its validated fallback).' }}

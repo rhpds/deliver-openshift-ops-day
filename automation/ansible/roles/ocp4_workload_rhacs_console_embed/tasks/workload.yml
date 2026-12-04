@@ -255,3 +255,19 @@
       Central exposed via native reencrypt route.
       Host: {{ _rhacs_central_reencrypt_host }},
       Termination: {{ r_central_route.resources[0].spec.tls.termination }}
+
+# Pre-warm module 15's RHACS configuration (Lightspeed risk-enrichment
+# envVar, file activity monitoring, the deployment-file-activity
+# securitypolicy, demo workloads, and the workshop image pre-pull).
+# Applying it here -- right after the route work, while the stack is
+# still converging from its install -- means the operator renders the
+# final state once and the matcher loads its vulnerability database
+# undisturbed. The module's setup script then finds everything in
+# place: its CR patches no-op and its CVE wait verifies in the time it
+# takes to poll. The script keeps applying all of this itself as a
+# fallback, so nothing here changes its behavior on clusters deployed
+# without this role having run.
+- name: Pre-warm the ACS module configuration
+  when: rhacs_prewarm_enabled | default(true)
+  ansible.builtin.include_role:
+    name: ocp4_workload_rhacs_prewarm
