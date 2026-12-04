@@ -535,7 +535,15 @@ wait_for_demo_scan_data() {
   local nudged_scan=false matcher_was_loading=false demo_nudge_attempted=false NUDGED_DEMO=''
   local intervened_indexer=false intervened_central=false intervened_matcher=false
   local starting_noted=false
-  local hard_cap=600 max_cap=1500 stall_secs=120
+  # hard_cap starts at the full worst-case matcher import window (30-60 min
+  # observed; see matcher_still_loading) rather than a short default raised
+  # later on evidence of loading: that evidence (a 3-minute log grep) goes
+  # quiet during the import's own retry backoff, so a stall in the
+  # "registered" stage with a healthy indexer -- exactly what the import
+  # looks like from here -- was timing out at the unraised default (600s)
+  # instead of waiting out the import, because the stall-intervention path
+  # for that stage (nudge_target_scan, below) never called bump_hard_cap.
+  local hard_cap=3600 max_cap=3600 stall_secs=120
   image_name="quay.io/mfoster/log4shell:0.1.0"
   password="$(read_admin_password)" \
     || { warn "Could not read the ACS admin password; skipping scan verification for ${image_name}."; return 0; }
