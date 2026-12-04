@@ -8,6 +8,16 @@ spec:
   selector:
     matchLabels:
       app: image-prefetch
+  # Roll out to every node at once: some prefetched images are distroless
+  # and cannot run the sleep command, leaving their container in
+  # CreateContainerError forever. With the default maxUnavailable of 1
+  # that permanently stalls the rollout and the remaining nodes never
+  # pull anything. The pull completes before the container start is even
+  # attempted, so readiness is irrelevant to the purpose.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 100%
   template:
     metadata:
       labels:
