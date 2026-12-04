@@ -1,0 +1,18 @@
+---
+# Deploy the module 15 demo workloads at deploy time so their images are
+# scanned while the learner works through earlier modules. The module's
+# setup script re-applies the same manifests idempotently, so this only
+# moves the work earlier; it never changes what the module does.
+rhacs_prewarm_deploy_demo_workloads: true
+
+# Public repo holding the demo application manifests (same repo the
+# module's setup step clones to ~/demo-applications on the bastion).
+rhacs_prewarm_demo_applications_repo: https://github.com/mfosterrox/demo-applications.git
+
+# Scratch location for the deploy-time clone. Not the bastion path: the
+# role runs on the deployer, not the learner bastion.
+rhacs_prewarm_demo_applications_dir: /tmp/rhacs-prewarm-demo-applications
+
+# Namespace the OpenShift Lightspeed operator lives in. The risk
+# enrichment endpoint, RBAC and network policy all target it.
+rhacs_prewarm_lightspeed_namespace: openshift-lightspeed
