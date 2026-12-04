@@ -190,13 +190,16 @@ if os.environ.get("SCANNER_V4_BUMP") == "true":
     sv4 = json.loads(json.dumps(spec.get("scannerV4") or {}))
     sv4_changed = False
     # scanner-v4-db OOMKills at the default 2Gi while Postgres loads the
-    # CVE database on first connect, and the indexer OOMKills at its
-    # default 2Gi during the initial vulnerability-definition load on
-    # memory-tight nodes -- both observed on event clusters, and either
-    # one means no image scan completes. 4Gi / 3Gi are verified stable.
-    # Only ever raised, never lowered, and folded into this same patch so
-    # the operator reconciles once instead of rolling the stack twice.
-    for comp, new_lim, new_req in (("db", "4Gi", "2Gi"), ("indexer", "3Gi", "1Gi")):
+    # CVE database on first connect (peak measured at 3520Mi; 4Gi verified
+    # stable). This is a safety net for clusters deployed before the role
+    # template carried the raised value -- on current clusters it is a
+    # no-op. The indexer is deliberately NOT bumped: its measured peak
+    # during a full cold-cluster drain is ~322Mi against the 2Gi limit,
+    # and any scannerV4 CR change makes the operator re-render the whole
+    # scanner-v4 family, which resets the matcher one-time vulnerability
+    # database import (~30 minutes, blocks all scans). Do not add indexer
+    # resources here.
+    for comp, new_lim, new_req in (("db", "4Gi", "2Gi"),):
         cur = sv4.get(comp) or {}
         res = cur.get("resources") or {}
         lims = dict(res.get("limits") or {})
@@ -986,10 +989,10 @@ main() {
     if oc get deployment scanner-v4-db -n "${ACS_NS}" >/dev/null 2>&1; then
       scanner_v4_bump=true
     fi
-    # All Central CR changes -- envVar, and the scanner-v4 db/indexer
-    # memory bumps -- go through one patch so the operator reconciles
-    # once and the stack rolls once (or not at all on a re-run where
-    # everything is already in place).
+    # All Central CR changes -- envVar and the scanner-v4 db memory safety
+    # net -- go through one patch so the operator reconciles once (or not
+    # at all on a re-run where everything is already in place). The indexer
+    # is intentionally left alone; see the comment in patch_stackrox_cr.
     patch_stackrox_cr central "${CENTRAL_NAME}" false "${RISK_ENRICHMENT_ENDPOINT}" "${scanner_v4_bump}"
     patch_stackrox_cr securedcluster "${SECURED_NAME}" true
     apply_fam_policy
