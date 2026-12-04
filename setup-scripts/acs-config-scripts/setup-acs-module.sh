@@ -405,9 +405,43 @@ matcher_still_loading() {
   [[ "${hits:-0}" -gt 0 ]]
 }
 
+nudge_target_scan() {
+  # Enrichment requests that fail while the matcher's vulnerability
+  # store is loading are dropped by Central, not retried, so an image
+  # that registered during the import can sit unscanned forever after
+  # the matcher becomes ready. Re-request the scan -- the same call
+  # the timeout fallback documents as the manual workaround, fired at
+  # the moment it becomes useful. Once per run.
+  if [[ "${nudged_scan}" == true ]]; then
+    return 0
+  fi
+  nudged_scan=true
+  info "Re-requesting a scan of ${image_name} via Central's API (enrichments that failed during the matcher import are dropped, not retried)..."
+  PASSWORD="${password}" CENTRAL_HOST="${host}" IMAGE_NAME="${image_name}" python3 - <<'PYEOF' || true
+import base64, json, os, ssl, urllib.request
+
+password = os.environ["PASSWORD"]
+host = os.environ["CENTRAL_HOST"]
+image_name = os.environ["IMAGE_NAME"]
+try:
+    ctx = ssl._create_unverified_context()
+    auth = base64.b64encode(f"admin:{password}".encode()).decode()
+    req = urllib.request.Request(
+        f"https://{host}/v1/images/scan",
+        data=json.dumps({"imageName": image_name, "force": True}).encode(),
+        headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"},
+        method="POST")
+    with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
+        pass
+except Exception:
+    pass  # the poll loop reports whether it worked
+PYEOF
+}
+
 wait_for_demo_scan_data() {
   local host password image_name
   local line stage count last_count=-1 last_progress=0 last_msg=0 last_mmsg=0
+  local nudged_scan=false matcher_was_loading=false
   local intervened_indexer=false intervened_central=false intervened_matcher=false
   local starting_noted=false
   local hard_cap=600 max_cap=1500 stall_secs=120
@@ -516,6 +550,7 @@ PYEOF
     # the import lasts (the ceiling is raised to cover the import
     # window) instead of timing out just before the data arrives.
     if [[ "${stage}" != "matched" ]] && matcher_still_loading; then
+      matcher_was_loading=true
       last_progress="${SECONDS}"
       if (( max_cap < 3600 )); then
         max_cap=3600
@@ -525,6 +560,14 @@ PYEOF
         last_mmsg="${SECONDS}"
         info "scanner-v4-matcher is still importing its vulnerability database (one-time load on a fresh install) - waiting it out (${SECONDS}s elapsed)..."
       fi
+    elif [[ "${matcher_was_loading}" == true && "${stage}" == "registered" ]]; then
+      # The matcher import just finished. Enrichments that failed while
+      # it ran were dropped, so re-request the target scan now rather
+      # than hoping a requeue happens on its own.
+      matcher_was_loading=false
+      nudge_target_scan
+      last_progress="${SECONDS}"
+      bump_hard_cap
     fi
     local stalled=$(( SECONDS - last_progress ))
 
@@ -578,7 +621,11 @@ PYEOF
                 ;;
               *)
                 # Healthy indexer with a registered-but-unindexed image:
-                # the scan queue is simply long. Patience, not restarts.
+                # the queue should be flowing. If it is not, the most
+                # likely cause is an enrichment that was dropped while
+                # the matcher was still loading -- re-request the scan
+                # once before settling into patience.
+                nudge_target_scan
                 ;;
             esac
           fi
