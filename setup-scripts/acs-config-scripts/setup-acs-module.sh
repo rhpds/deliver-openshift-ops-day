@@ -405,6 +405,97 @@ matcher_still_loading() {
   [[ "${hits:-0}" -gt 0 ]]
 }
 
+# The demo images the module deploys (deploy_workloads' set). The wait
+# nudges these ahead of the cluster-wide scan backlog: Central's
+# reprocessor drains ~300 images on a fresh install, and without a
+# nudge the demo images sit behind all of them even after the matcher
+# finishes loading. Everything still gets scanned -- the module just
+# stops waiting behind infrastructure it does not use.
+DEMO_IMAGES=(
+  "quay.io/mfoster/apache-struts:0.1.0"
+  "quay.io/mfoster/dvwa:0.1.0"
+  "quay.io/mfoster/emojivoto-emoji-svc:0.1.0"
+  "quay.io/mfoster/emojivoto-voting-svc:0.1.0"
+  "quay.io/mfoster/emojivoto-web:0.1.0"
+  "quay.io/mfoster/log4shell:0.1.0"
+  "quay.io/mfoster/webgoat:0.1.0"
+  "quay.io/skupper/patient-portal-database"
+  "quay.io/skupper/patient-portal-frontend:latest"
+  "quay.io/skupper/patient-portal-payment-processor"
+  "registry.access.redhat.com/ubi9/ubi:latest"
+)
+
+# Fire Central's /v1/images/scan for every demo image that is registered
+# but not scanned yet, once per image per run. This jumps them ahead of
+# the reprocessor backlog. Only useful when the matcher's vulnerability
+# store is initialized -- enrichment requests that fail while it loads
+# are dropped, not retried -- so callers only invoke it at the right
+# moments (matcher already loaded, or the moment its import finishes).
+nudge_demo_images() {
+  local password="$1"
+  local host="$2"
+  local nudged_any=false
+  local img
+  for img in "${DEMO_IMAGES[@]}"; do
+    # once per image per run
+    [[ " ${NUDGED_DEMO:-} " == *" ${img} "* ]] && continue
+    if PASSWORD="${password}" CENTRAL_HOST="${host}" IMAGE_NAME="${img}" python3 - <<'PYEOF'
+import base64, json, os, ssl, sys, urllib.request
+
+password = os.environ["PASSWORD"]
+host = os.environ["CENTRAL_HOST"]
+image_name = os.environ["IMAGE_NAME"]
+try:
+    ctx = ssl._create_unverified_context()
+    auth = base64.b64encode(f"admin:{password}".encode()).decode()
+
+    # Only nudge images Central already knows about and has not scanned.
+    req = urllib.request.Request(
+        f"https://{host}/v1/images?pagination.limit=1000",
+        headers={"Authorization": f"Basic {auth}"})
+    with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
+        images = json.loads(resp.read().decode()).get("images", [])
+    image_id = None
+    for item in images:
+        name = item.get("name")
+        full = name.get("fullName") if isinstance(name, dict) else str(name)
+        if full == image_name or full.startswith(image_name):
+            image_id = item.get("id")
+            break
+    if not image_id:
+        sys.exit(1)  # not registered yet; a later round can retry
+
+    req = urllib.request.Request(
+        f"https://{host}/v1/images/{image_id}",
+        headers={"Authorization": f"Basic {auth}"})
+    with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
+        doc = json.loads(resp.read().decode())
+    if (doc.get("scan") or {}).get("components"):
+        print(f"ALREADY_SCANNED {image_name}")
+        sys.exit(0)
+
+    req = urllib.request.Request(
+        f"https://{host}/v1/images/scan",
+        data=json.dumps({"imageName": image_name, "force": True}).encode(),
+        headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"},
+        method="POST")
+    with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
+        pass
+    print(f"NUDGED {image_name}")
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(1)
+PYEOF
+    then
+      NUDGED_DEMO="${NUDGED_DEMO:-} ${img}"
+      nudged_any=true
+    fi
+  done
+  [[ "${nudged_any}" == true ]] && info "Demo images nudged ahead of the cluster-wide scan backlog."
+  return 0
+}
+
 nudge_target_scan() {
   # Enrichment requests that fail while the matcher's vulnerability
   # store is loading are dropped by Central, not retried, so an image
@@ -441,7 +532,7 @@ PYEOF
 wait_for_demo_scan_data() {
   local host password image_name
   local line stage count last_count=-1 last_progress=0 last_msg=0 last_mmsg=0
-  local nudged_scan=false matcher_was_loading=false
+  local nudged_scan=false matcher_was_loading=false demo_nudge_attempted=false NUDGED_DEMO=''
   local intervened_indexer=false intervened_central=false intervened_matcher=false
   local starting_noted=false
   local hard_cap=600 max_cap=1500 stall_secs=120
@@ -511,6 +602,17 @@ PYEOF
     stage="${line%%|*}"
     count="${line#*|}"
 
+    # Once Central is answering: on a warm cluster (matcher already
+    # initialized) nudge the demo images ahead of any remaining backlog
+    # right away. On a cold cluster the matcher-finished transition
+    # below fires the nudge instead, at the moment it can succeed.
+    if [[ "${demo_nudge_attempted}" == false && "${stage}" != "error" && "${stage}" != "matched" ]]; then
+      demo_nudge_attempted=true
+      if ! matcher_still_loading; then
+        nudge_demo_images "${password}" "${host}"
+      fi
+    fi
+
     if [[ "${stage}" == "matched" ]]; then
       info "Image scan verified: ${image_name} has CVE data (CVE-2021-44228 present)."
       return 0
@@ -560,11 +662,13 @@ PYEOF
         last_mmsg="${SECONDS}"
         info "scanner-v4-matcher is still importing its vulnerability database (one-time load on a fresh install) - waiting it out (${SECONDS}s elapsed)..."
       fi
-    elif [[ "${matcher_was_loading}" == true && "${stage}" == "registered" ]]; then
+    elif [[ "${matcher_was_loading}" == true && "${stage}" != "matched" ]]; then
       # The matcher import just finished. Enrichments that failed while
-      # it ran were dropped, so re-request the target scan now rather
-      # than hoping a requeue happens on its own.
+      # it ran were dropped, so re-request the demo image scans now --
+      # ahead of the cluster-wide backlog -- rather than hoping a
+      # requeue happens on its own.
       matcher_was_loading=false
+      nudge_demo_images "${password}" "${host}"
       nudge_target_scan
       last_progress="${SECONDS}"
       bump_hard_cap
