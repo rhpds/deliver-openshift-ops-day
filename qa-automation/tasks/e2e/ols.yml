@@ -112,6 +112,12 @@
     namespace: openshift-lightspeed
     label_selectors:
       - app.kubernetes.io/name=lightspeed-service-api
+    # Only Running pods: a label selector alone matches evicted/failed pod
+    # corpses, and items[0] then points the query exec at a dead pod
+    # (observed live: 9 Evicted pods lingered after control-plane
+    # DiskPressure churn, and the task exec'd into one of those).
+    field_selectors:
+      - status.phase=Running
   register: hc_ols_e2e_pods
   failed_when: hc_ols_e2e_pods.resources | default([]) | length == 0
 
