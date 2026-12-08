@@ -17,6 +17,15 @@
 # This triggers a rolling restart of the master MachineConfigPool (one node at
 # a time). We wait for the pool to fully update before continuing so that all
 # subsequent workloads run on nodes with the correct kubelet settings.
+#
+# The same settings are applied to the worker pool as a separate KubeletConfig:
+# the workshop's dedicated worker carries the workload image sprawl and, with
+# the default thresholds, its image GC stays silent until 85% while the
+# eviction wall sits near 90% (observed live on cluster-t6s6r: 78% used, 171
+# cached images, GC inactive while every master was already pruning). After
+# applying the worker pool config the node self-regulates at the 75% threshold.
+# On pure 3-node compact clusters the worker pool has no machines and the
+# config renders without rolling anything.
 # ==============================================================================
 
 - name: Apply KubeletConfig to lower image GC thresholds on compact cluster nodes
@@ -89,6 +98,79 @@
   delay: 20
   until: >-
     (r_mcp_done | deliver_openshift_ops_day.automation.ops_permanent_error) or ((r_mcp_done | deliver_openshift_ops_day.automation.ops_ready('pool')))
+  when: ACTION == "provision"
+
+- name: Apply the same KubeletConfig to the worker pool
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: machineconfiguration.openshift.io/v1
+      kind: KubeletConfig
+      metadata:
+        name: compact-cluster-image-gc-worker
+      spec:
+        machineConfigPoolSelector:
+          matchLabels:
+            pools.operator.machineconfiguration.openshift.io/worker: ""
+        kubeletConfig:
+          imageGCHighThresholdPercent: 75
+          imageGCLowThresholdPercent: 65
+          registryPullQPS: 15
+          registryBurst: 30
+  register: r_kubelet_config_worker
+  until: >-
+    (r_kubelet_config_worker | deliver_openshift_ops_day.automation.ops_permanent_error) or ((r_kubelet_config_worker
+    is succeeded))
+  retries: "{{ ops_day_api_retries | default(120) }}"
+  delay: "{{ ops_day_retry_delay | default(10) }}"
+  when: ACTION == "provision"
+
+- name: Wait for the worker KubeletConfig to be observed and accepted
+  kubernetes.core.k8s_info:
+    api_version: machineconfiguration.openshift.io/v1
+    kind: KubeletConfig
+    name: compact-cluster-image-gc-worker
+  register: _ops_kubelet_worker_ready
+  until: >-
+    (_ops_kubelet_worker_ready | deliver_openshift_ops_day.automation.ops_permanent_error) or ((_ops_kubelet_worker_ready
+    | deliver_openshift_ops_day.automation.ops_ready('kubeletconfig')))
+  retries: "{{ ops_day_readiness_retries | default(120) }}"
+  delay: "{{ ops_day_retry_delay | default(10) }}"
+  when: ACTION == "provision"
+
+- name: Wait for MachineConfigPool worker to begin rolling out new KubeletConfig
+  kubernetes.core.k8s_info:
+    api_version: machineconfiguration.openshift.io/v1
+    kind: MachineConfigPool
+    name: worker
+  register: r_mcp_worker_updating
+  retries: 18
+  delay: 10
+  until: >-
+    (r_mcp_worker_updating | deliver_openshift_ops_day.automation.ops_permanent_error) or ((r_mcp_worker_updating
+    is succeeded and r_mcp_worker_updating.resources | default([]) | length > 0 and ( r_mcp_worker_updating.resources[0].status.conditions
+      | selectattr('type', 'equalto', 'Updating')
+      | selectattr('status', 'equalto', 'True')
+      | list | length > 0
+    or (r_mcp_worker_updating.resources[0].status.updatedMachineCount | default(0) | int)
+      < (r_mcp_worker_updating.resources[0].status.machineCount | default(1) | int)
+    )))
+  when:
+    - ACTION == "provision"
+    - r_kubelet_config_worker is changed
+  ignore_errors: true
+
+- name: Wait for MachineConfigPool worker to finish rolling update
+  kubernetes.core.k8s_info:
+    api_version: machineconfiguration.openshift.io/v1
+    kind: MachineConfigPool
+    name: worker
+  register: r_mcp_worker_done
+  retries: "{{ ops_day_preflight_pool_retries | default(90) }}"
+  delay: 20
+  until: >-
+    (r_mcp_worker_done | deliver_openshift_ops_day.automation.ops_permanent_error) or ((r_mcp_worker_done
+    | deliver_openshift_ops_day.automation.ops_ready('pool')))
   when: ACTION == "provision"
 
 - name: Wait for nodes to finish configuration and return Ready
