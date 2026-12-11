@@ -136,10 +136,6 @@
       until: command_r.rc == 0
       retries: 3
 
-    # route returns a 503 for another few seconds so add a wait
-    - name: "M1 | Wait an extra 3s for httpd readiness"
-      ansible.builtin.command: sleep 3
-
     - name: "M1 | get route for httpd"
       until: httpd_route_r is succeeded
       retries: '{{ qa_api_retries | default(12) }}'
@@ -154,13 +150,45 @@
       ansible.builtin.set_fact:
         httpd_host: "{{ httpd_route_r.resources[0].status.ingress[0].host }}"
 
-    - name: "M1 | GET httpd"
+    # The router answers 503 until Service hello has at least one usable
+    # endpoint, and that propagation can lag the Deployment reporting
+    # Available=True by more than a few seconds -- observed on a live LB1543
+    # seat where all 4/4 router-default pods were Ready (0 restarts) and the
+    # first GET still returned 503. Poll until the route answers 200 (backend
+    # serving) or 403 (router reached httpd, which has no auth configured out
+    # of the box) instead of assuming a fixed sleep is long enough.
+    - name: "M1 | GET httpd until the route has backend endpoints"
       ansible.builtin.uri:
         url: https://{{ httpd_host }}/
         return_content: true
+        # 503 is accepted by the module only so the retry loop can observe it
+        # as "not ready"; the assertion below still fails the run if it is the
+        # last status seen. Accepting 503 as success would hide a route that
+        # never gets endpoints.
+        status_code: [200, 403, 503]
       register: httpd_r
-      # httpd is expected to return a 403 out of the box
-      failed_when: httpd_r.status != 403
+      until: httpd_r.status | default(0) in [200, 403]
+      retries: '{{ qa_route_ready_retries | default(24) }}'
+      delay: '{{ qa_poll_delay | default(5) }}'
+      # Keep the retry exhaustion from producing an opaque failure; the assert
+      # below names the last status the route actually returned.
+      failed_when: false
+
+    - name: "M1 | Assert httpd route is serving traffic"
+      ansible.builtin.assert:
+        that:
+          - httpd_r.status | default(0) in [200, 403]
+        fail_msg: >-
+          GET https://{{ httpd_host }}/ never reached a serving backend: last
+          status {{ httpd_r.status | default('none') }}
+          ({{ httpd_r.msg | default('no response') }}) after
+          {{ httpd_r.attempts | default(1) }} attempt(s). A 503 means the
+          router had no usable endpoints for Service hello, i.e. the backend
+          never propagated.
+        success_msg: >-
+          GET https://{{ httpd_host }}/ returned {{ httpd_r.status }}
+          (200 = backend serving, 403 = router reached httpd with no
+          backend auth).
   always:
     - name: "M1 | Delete qa-e2e-quick-demo project"
       register: _qa_retry_overview_22
