@@ -1,0 +1,79 @@
+= ocp4_workload_olm_role_aggregation
+
+== Role overview
+
+Turns off OLM (v0) role aggregation on the cluster before the Advanced Cluster
+Security (ACS) operator is used, and keeps the two things that relied on it
+working.
+
+== The problem this prevents
+
+OLM generates a ClusterRole for every custom resource an operator owns and
+labels it so Kubernetes folds it into the default `admin` and `edit`
+ClusterRoles (bulletin RHSB-2026-022, CVE-2026-133354). ACS operator 5.0.2 and
+later check for this: if the default `admin` or `edit` role can create a
+`Central`, the operator marks the Central as tainted and refuses to reconcile
+it:
+
+----
+Unsafe RBAC check failed: default edit or admin ClusterRole allows creating centrals
+terminal error: tainted resource ... (reason: UnsafeRBAC)
+----
+
+The RHACS role then waits 120 times for Central to become available and fails
+the whole deployment.
+
+== What this role does
+
+. Sets `OLMConfig/cluster` to `spec.features.roleAggregation.disable: true`
+  and waits for OLM to remove the aggregation labels from its ClusterRoles.
+. Grants the ACM klusterlet work agent (`klusterlet-work-sa`) direct access to
+  `perses.dev` and `observability.openshift.io/uiplugins`. The agent is bound
+  to the `admin` ClusterRole and used these through aggregation. Without the
+  grant, the multicluster observability add-on cannot apply its Perses
+  dashboards and UIPlugin.
+. Deletes a Central that the operator already tainted (only happens when the
+  deployment is rerun after a failed attempt). The RHACS role recreates it.
+
+The role is best effort and idempotent, and must run before
+`agnosticd.core_workloads.ocp4_workload_rhacs`.
+
+== What changes for users
+
+`admin` and `edit` no longer inherit permissions on operator-owned custom
+resources, for example Argo CD, HyperConverged, Ceph or `Central`. Ordinary
+resources are unaffected, and so are virtual machines, clones, snapshots,
+restores, DataVolumes and PipelineRuns, because KubeVirt and Tekton ship their
+own roles. The workshop `admin` user is a cluster-admin and is unaffected.
+
+== Variables
+
+[cols="2,1,3"]
+|===
+| Variable | Default | Purpose
+
+| `ocp4_workload_olm_role_aggregation_enable`
+| `true`
+| Set to `false` to skip the whole role.
+
+| `ocp4_workload_olm_role_aggregation_disable`
+| `true`
+| Disable role aggregation through the OLMConfig.
+
+| `ocp4_workload_olm_role_aggregation_grant_klusterlet`
+| `true`
+| Create the ClusterRole and binding for the klusterlet work agent.
+
+| `ocp4_workload_olm_role_aggregation_delete_tainted_central`
+| `true`
+| Delete Centrals the operator has tainted.
+
+| `ocp4_workload_olm_role_aggregation_wait_retries`, `..._wait_delay`
+| `30`, `10`
+| How long to wait for OLM to remove the aggregation labels.
+|===
+
+== Rollback
+
+Set `ocp4_workload_olm_role_aggregation_enable: false`, or run
+`oc patch olmconfig cluster --type=merge -p '{"spec":{"features":{"roleAggregation":{"disable":false}}}}'`.

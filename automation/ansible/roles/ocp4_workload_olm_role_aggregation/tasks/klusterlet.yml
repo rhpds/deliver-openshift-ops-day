@@ -1,0 +1,43 @@
+---
+- name: Check whether the klusterlet work service account exists
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: ServiceAccount
+    name: "{{ ocp4_workload_olm_role_aggregation_klusterlet_service_account }}"
+    namespace: "{{ ocp4_workload_olm_role_aggregation_klusterlet_namespace }}"
+  register: r_ra_sa
+
+# ACM may not be installed yet when this role runs. The binding is harmless
+# without the service account, so create it either way.
+- name: Create the ClusterRole for the observability APIs
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: "{{ ocp4_workload_olm_role_aggregation_klusterlet_role }}"
+      rules:
+        - apiGroups: [perses.dev]
+          resources: [persesdashboards, persesdatasources, perses, persesglobaldatasources]
+          verbs: [get, list, watch, create, update, patch, delete]
+        - apiGroups: [observability.openshift.io]
+          resources: [uiplugins]
+          verbs: [get, list, watch, create, update, patch, delete]
+
+- name: Bind it to the klusterlet work service account
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: "{{ ocp4_workload_olm_role_aggregation_klusterlet_role }}"
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: "{{ ocp4_workload_olm_role_aggregation_klusterlet_role }}"
+      subjects:
+        - kind: ServiceAccount
+          name: "{{ ocp4_workload_olm_role_aggregation_klusterlet_service_account }}"
+          namespace: "{{ ocp4_workload_olm_role_aggregation_klusterlet_namespace }}"

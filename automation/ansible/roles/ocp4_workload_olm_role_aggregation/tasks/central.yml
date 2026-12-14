@@ -1,0 +1,26 @@
+---
+# The Central CRD only exists once the ACS operator is installed, so a missing
+# CRD simply means there is nothing to clean up.
+- name: Look for Central resources
+  kubernetes.core.k8s_info:
+    api_version: platform.stackrox.io/v1alpha1
+    kind: Central
+  register: r_ra_central
+  failed_when: false
+
+- name: Delete Centrals the operator has tainted so the RHACS role can recreate them
+  when: >-
+    item.status.conditions | default([])
+    | selectattr('type', 'equalto', 'Tainted')
+    | selectattr('status', 'equalto', 'True') | list | length > 0
+  kubernetes.core.k8s:
+    state: absent
+    api_version: platform.stackrox.io/v1alpha1
+    kind: Central
+    name: "{{ item.metadata.name }}"
+    namespace: "{{ item.metadata.namespace }}"
+    wait: true
+    wait_timeout: 120
+  loop: "{{ r_ra_central.resources | default([]) }}"
+  loop_control:
+    label: "{{ item.metadata.namespace }}/{{ item.metadata.name }}"

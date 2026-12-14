@@ -1,0 +1,25 @@
+---
+# Best effort by design. If a step fails the deployment continues, and the
+# RHACS role then reports the operator's own error, which names the cause.
+- name: Disable OLM role aggregation (best effort)
+  when: ocp4_workload_olm_role_aggregation_enable | bool
+  block:
+    - name: Turn off role aggregation
+      when: ocp4_workload_olm_role_aggregation_disable | bool
+      ansible.builtin.include_tasks: disable.yml
+
+    - name: Let the ACM klusterlet work agent keep the observability APIs
+      when: ocp4_workload_olm_role_aggregation_grant_klusterlet | bool
+      ansible.builtin.include_tasks: klusterlet.yml
+
+    - name: Remove a Central tainted by the earlier setting
+      when: ocp4_workload_olm_role_aggregation_delete_tainted_central | bool
+      ansible.builtin.include_tasks: central.yml
+  rescue:
+    - name: Report that the change did not complete
+      ansible.builtin.debug:
+        msg: >-
+          OLM role aggregation change did not complete
+          ({{ ansible_failed_result.msg | default('unknown error') }}).
+          The deployment continues. If RHACS Central then reports
+          "tainted resource ... UnsafeRBAC", see the role readme.
