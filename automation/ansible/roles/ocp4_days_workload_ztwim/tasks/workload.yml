@@ -12,6 +12,10 @@
     kind: Namespace
     name: "{{ ocp4_days_workload_ztwim_namespace }}"
 
+- name: Verify the LB1543 snapshot catalog before installing ZTWIM
+  ansible.builtin.include_tasks: catalog_readiness.yml
+  when: ocp4_days_workload_ztwim_use_catalog_snapshot | bool
+
 - name: Install Zero Trust Workload Identity Manager operator
   ansible.builtin.include_role:
     name: deliver_openshift_ops_day.automation.ocp4_workload_operator_install
