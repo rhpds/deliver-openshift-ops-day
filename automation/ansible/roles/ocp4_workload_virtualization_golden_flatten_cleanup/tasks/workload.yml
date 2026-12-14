@@ -1,0 +1,17 @@
+---
+# Best effort by design, like the role that creates these objects.
+- name: Remove the golden image pre-flatten probe objects (best effort)
+  when: ocp4_workload_virtualization_golden_flatten_enable | bool
+  block:
+    - name: Run the cleanup
+      ansible.builtin.include_tasks: cleanup.yml
+  rescue:
+    - name: Report that the cleanup did not complete
+      ansible.builtin.debug:
+        msg: >-
+          Golden image pre-flatten cleanup did not complete
+          ({{ ansible_failed_result.msg | default('unknown error') }}).
+          The probe snapshot and volume named
+          {{ ocp4_workload_virtualization_golden_flatten_probe_name }} in
+          {{ ocp4_workload_virtualization_golden_flatten_namespace }} can be
+          deleted by hand. They are harmless.

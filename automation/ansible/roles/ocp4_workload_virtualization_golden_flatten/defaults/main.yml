@@ -1,0 +1,23 @@
+---
+# Pre-flatten the golden boot image's backing volume at deploy time, before
+# any student VM exists. See readme.adoc for why this is needed.
+ocp4_workload_virtualization_golden_flatten_enable: true
+
+# The golden image DataSource and where it lives.
+ocp4_workload_virtualization_golden_flatten_datasource: rhel9
+ocp4_workload_virtualization_golden_flatten_namespace: openshift-virtualization-os-images
+
+# Storage used for the throwaway probe volume. It must bind immediately
+# because no pod ever mounts it.
+ocp4_workload_virtualization_golden_flatten_storage_class: ocs-external-storagecluster-ceph-rbd-immediate
+
+# Snapshot class matching the golden image's storage.
+ocp4_workload_virtualization_golden_flatten_snapshot_class: ocs-external-storagecluster-rbdplugin-snapclass
+
+# Names of the temporary objects and the marker ConfigMap.
+ocp4_workload_virtualization_golden_flatten_probe_name: ops-day-golden-flatten-probe
+ocp4_workload_virtualization_golden_flatten_marker_name: ops-day-golden-flatten
+
+# Seconds the probe objects stay in place so the background flatten can
+# finish before the cleanup role removes them.
+ocp4_workload_virtualization_golden_flatten_settle_seconds: 300
