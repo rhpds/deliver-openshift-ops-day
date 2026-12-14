@@ -278,7 +278,7 @@ Need another copy of a VM - for testing, dev environments, or scaling out? Clone
 
 **Step 1: Stop the VM**
 
-Cloning a running VM requires taking a live snapshot first, which is slow and unreliable on this infrastructure. Stop the VM before cloning - OpenShift can then clone the disk directly, which is fast and always works.
+Cloning a running VM requires taking a live snapshot first. On this infrastructure that is slow, and on a fresh cluster it can leave the running VM unable to start new programs, so you could no longer log in to it. Stop the VM before cloning - OpenShift can then clone the disk directly, which is fast and always works.
 
 . On the **rhel9-vm** details page, click **Actions** -> **Stop**
 . Wait until the status shows **Stopped**
@@ -307,6 +307,8 @@ IMPORTANT: Click back to **rhel9-vm** in the left sidebar before continuing. The
 Every operations team has been burned by a patch that broke something. Snapshots give you a safety net - capture the VM's disk and configuration before a change, and roll back in seconds if it goes wrong.
 
 **Step 1: Take a Snapshot**
+
+IMPORTANT: Check that **rhel9-vm** still shows **Stopped** from the clone step. Take the snapshot while the VM is stopped, for the same reason as before.
 
 . Navigate to **rhel9-vm** (not the clone) and open its details page. Click **Actions** -> **Take snapshot**
 +
@@ -346,7 +348,11 @@ Now connect to the VM console:
 virtctl console rhel9-vm -n vm-demo
 ----
 
-After connecting, press **Enter** to get the login prompt. Log in with the credentials above, then run these commands inside the VM to make changes we can verify after restore:
+After connecting, press **Enter** to get the login prompt.
+
+TIP: If the login prompt just shows the banner again after you type the username, the VM lost the connection to its disk. Press **Ctrl+]** to leave the console, restart the VM with `virtctl restart rhel9-vm -n vm-demo`, wait a minute, and connect again.
+
+Log in with the credentials above, then run these commands inside the VM to make changes we can verify after restore:
 
 [source,bash]
 ----
