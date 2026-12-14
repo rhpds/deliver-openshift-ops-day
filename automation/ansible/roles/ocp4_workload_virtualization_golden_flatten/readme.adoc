@@ -12,8 +12,9 @@ objects at the end of the deployment.
 A VM disk created from the golden image is a copy-on-write clone of the
 golden snapshot's backing RBD image. The first time anything takes a CSI
 snapshot of a volume cloned from it (the module's *Clone* and *Take snapshot*
-steps do), ceph-csi sees that its clone depth is already at its soft limit
-(1) and queues a background `rbd flatten` of the golden snapshot's backing
+steps do), ceph-csi sees that the golden snapshot's backing image is already one clone
+deep, which is at its limit for snapshot clones (stock ceph-csi behavior, not a
+setting made by this platform), and queues a background `rbd flatten` of that
 image. When the flatten finishes, the old ancestor image is trashed.
 
 A node that already has the student's disk mapped keeps the old parent chain
@@ -72,6 +73,15 @@ Both roles are best effort. They never fail a deployment.
 | `ocp4_workload_virtualization_golden_flatten_snapshot_class`
 | `ocs-external-storagecluster-rbdplugin-snapclass`
 | Snapshot class for the probe snapshot.
+
+| `ocp4_workload_virtualization_golden_flatten_wait_retries`
+| `30`
+| How many times to check that the DataSource is Ready before giving up. With
+the delay below this is a 5 minute wait.
+
+| `ocp4_workload_virtualization_golden_flatten_wait_delay`
+| `10`
+| Seconds between those checks.
 
 | `ocp4_workload_virtualization_golden_flatten_settle_seconds`
 | `300`

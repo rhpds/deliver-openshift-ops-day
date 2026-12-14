@@ -18,6 +18,12 @@ ocp4_workload_virtualization_golden_flatten_snapshot_class: ocs-external-storage
 ocp4_workload_virtualization_golden_flatten_probe_name: ops-day-golden-flatten-probe
 ocp4_workload_virtualization_golden_flatten_marker_name: ops-day-golden-flatten
 
+# How long to wait for the golden image DataSource to become Ready before
+# giving up. This role is best effort, so keep it short: the default is 30
+# tries, 10 seconds apart (5 minutes), not the repo-wide 20 minute readiness wait.
+ocp4_workload_virtualization_golden_flatten_wait_retries: 30
+ocp4_workload_virtualization_golden_flatten_wait_delay: 10
+
 # Seconds the probe objects stay in place so the background flatten can
 # finish before the cleanup role removes them.
 ocp4_workload_virtualization_golden_flatten_settle_seconds: 300
