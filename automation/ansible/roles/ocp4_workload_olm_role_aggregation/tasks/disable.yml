@@ -1,0 +1,49 @@
+---
+- name: Read the OLMConfig
+  kubernetes.core.k8s_info:
+    api_version: operators.coreos.com/v1
+    kind: OLMConfig
+    name: cluster
+  register: r_olm_cfg
+
+- name: Work out whether aggregation is already disabled
+  ansible.builtin.set_fact:
+    _ra_already: >-
+      {{ r_olm_cfg.resources | length > 0
+         and (r_olm_cfg.resources[0].spec.features.roleAggregation.disable
+              | default(false) | bool) }}
+
+- name: Say so when aggregation is already off
+  when: _ra_already | bool
+  ansible.builtin.debug:
+    msg: OLM role aggregation is already disabled.
+
+- name: Disable OLM role aggregation
+  when: not (_ra_already | bool)
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1
+      kind: OLMConfig
+      metadata:
+        name: cluster
+      spec:
+        features:
+          roleAggregation:
+            disable: true
+
+# The ClusterRoles OLM generates for each owned CRD carry both the admin and
+# edit labels, so waiting on admin is enough. A few roles that operators ship
+# in their own CSV (for example the DevWorkspace roles) aggregate to edit and
+# view on purpose and are not affected by this setting.
+- name: Wait for OLM to remove the aggregation labels from its ClusterRoles
+  kubernetes.core.k8s_info:
+    api_version: rbac.authorization.k8s.io/v1
+    kind: ClusterRole
+    label_selectors:
+      - olm.managed=true
+      - rbac.authorization.k8s.io/aggregate-to-admin
+  register: r_ra_labels
+  retries: "{{ ocp4_workload_olm_role_aggregation_wait_retries }}"
+  delay: "{{ ocp4_workload_olm_role_aggregation_wait_delay }}"
+  until: r_ra_labels.resources | default([]) | length == 0

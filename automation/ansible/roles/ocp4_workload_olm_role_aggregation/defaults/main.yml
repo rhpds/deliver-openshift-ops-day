@@ -1,0 +1,26 @@
+---
+# Turn off OLM (v0) role aggregation before any operator that checks for it is
+# installed. See readme.adoc for why this is needed.
+ocp4_workload_olm_role_aggregation_enable: true
+
+# Turn aggregation off with the OLMConfig named "cluster". Set to false to
+# leave the cluster default alone and only run the other steps.
+ocp4_workload_olm_role_aggregation_disable: true
+
+# With aggregation off, the ACM klusterlet work agent loses the operator API
+# permissions it used to inherit through the admin ClusterRole. The
+# multicluster observability add-on needs these two groups, so grant them to
+# that one service account directly.
+ocp4_workload_olm_role_aggregation_grant_klusterlet: true
+ocp4_workload_olm_role_aggregation_klusterlet_namespace: open-cluster-management-agent
+ocp4_workload_olm_role_aggregation_klusterlet_service_account: klusterlet-work-sa
+ocp4_workload_olm_role_aggregation_klusterlet_role: ops-day-klusterlet-work-operator-apis
+
+# A Central that was created while aggregation was still on is tainted by the
+# ACS operator and can only be deleted and recreated. Delete such a Central so
+# the RHACS role recreates it. Normally there is none on a first deployment.
+ocp4_workload_olm_role_aggregation_delete_tainted_central: true
+
+# How long to wait for OLM to remove the aggregation labels.
+ocp4_workload_olm_role_aggregation_wait_retries: 30
+ocp4_workload_olm_role_aggregation_wait_delay: 10
