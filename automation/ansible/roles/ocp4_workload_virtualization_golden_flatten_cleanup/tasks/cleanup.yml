@@ -1,0 +1,66 @@
+---
+- name: Read the pre-flatten marker
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: ConfigMap
+    name: "{{ ocp4_workload_virtualization_golden_flatten_marker_name }}"
+    namespace: "{{ ocp4_workload_virtualization_golden_flatten_namespace }}"
+  register: r_gfc_marker
+
+- name: Work out whether there is anything to clean up
+  ansible.builtin.set_fact:
+    _gfc_pending: >-
+      {{ (r_gfc_marker.resources | default([]) | length > 0)
+      and (r_gfc_marker.resources[0].data.state | default('') == 'triggered') }}
+
+- name: Say so when there is nothing to clean up
+  when: not (_gfc_pending | bool)
+  ansible.builtin.debug:
+    msg: "No pending golden image pre-flatten. Nothing to clean up."
+
+- name: Clean up the pre-flatten probe objects
+  when: _gfc_pending | bool
+  block:
+    - name: Work out how much of the settle time is left
+      ansible.builtin.set_fact:
+        _gfc_remaining: >-
+          {{ [ (ocp4_workload_virtualization_golden_flatten_settle_seconds | int)
+          - ((lookup('pipe', 'date -u +%s') | int)
+          - (r_gfc_marker.resources[0].data.triggeredEpoch | int)), 0 ] | max }}
+
+    - name: Let the background flatten finish
+      when: _gfc_remaining | int > 0
+      ansible.builtin.wait_for:
+        timeout: "{{ _gfc_remaining | int }}"
+
+    - name: Delete the probe snapshot
+      kubernetes.core.k8s:
+        state: absent
+        api_version: snapshot.storage.k8s.io/v1
+        kind: VolumeSnapshot
+        name: "{{ ocp4_workload_virtualization_golden_flatten_probe_name }}"
+        namespace: "{{ ocp4_workload_virtualization_golden_flatten_namespace }}"
+        wait: true
+        wait_timeout: 300
+
+    - name: Delete the probe volume
+      kubernetes.core.k8s:
+        state: absent
+        api_version: v1
+        kind: PersistentVolumeClaim
+        name: "{{ ocp4_workload_virtualization_golden_flatten_probe_name }}"
+        namespace: "{{ ocp4_workload_virtualization_golden_flatten_namespace }}"
+        wait: true
+        wait_timeout: 300
+
+    - name: Mark the pre-flatten as complete
+      kubernetes.core.k8s:
+        state: patched
+        api_version: v1
+        kind: ConfigMap
+        name: "{{ ocp4_workload_virtualization_golden_flatten_marker_name }}"
+        namespace: "{{ ocp4_workload_virtualization_golden_flatten_namespace }}"
+        definition:
+          data:
+            state: done
+            completedEpoch: "{{ lookup('pipe', 'date -u +%s') }}"

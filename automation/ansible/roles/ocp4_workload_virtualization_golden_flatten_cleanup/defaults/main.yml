@@ -1,0 +1,10 @@
+---
+# Must match the values used by ocp4_workload_virtualization_golden_flatten.
+ocp4_workload_virtualization_golden_flatten_enable: true
+ocp4_workload_virtualization_golden_flatten_namespace: openshift-virtualization-os-images
+ocp4_workload_virtualization_golden_flatten_probe_name: ops-day-golden-flatten-probe
+ocp4_workload_virtualization_golden_flatten_marker_name: ops-day-golden-flatten
+
+# Minimum seconds between the flatten being started and the probe objects
+# being removed. Normally the deployment has already taken far longer.
+ocp4_workload_virtualization_golden_flatten_settle_seconds: 300

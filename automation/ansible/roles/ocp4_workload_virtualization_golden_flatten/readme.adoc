@@ -1,0 +1,106 @@
+= ocp4_workload_virtualization_golden_flatten
+
+== Role overview
+
+Pre-flattens the backing volume of the golden boot image (the `rhel9`
+DataSource) at deploy time, before any student VM exists. The matching role
+`ocp4_workload_virtualization_golden_flatten_cleanup` removes the temporary
+objects at the end of the deployment.
+
+== The problem this prevents
+
+A VM disk created from the golden image is a copy-on-write clone of the
+golden snapshot's backing RBD image. The first time anything takes a CSI
+snapshot of a volume cloned from it (the module's *Clone* and *Take snapshot*
+steps do), ceph-csi sees that the golden snapshot's backing image is already one clone
+deep, which is at its limit for snapshot clones (stock ceph-csi behavior, not a
+setting made by this platform), and queues a background `rbd flatten` of that
+image. When the flatten finishes, the old ancestor image is trashed.
+
+A node that already has the student's disk mapped keeps the old parent chain
+in the kernel. From then on, every block the guest inherited from the golden
+image and never rewrote reads back as zeros, with no error. The guest keeps
+running, but any program it has not already loaded fails:
+
+* `/bin/login` and `sshd-session` fail with `Exec format error`, so serial
+  login redisplays the banner and ssh resets the connection
+* systemd reads unit files as empty ("Service has no ExecStart=")
+
+Restarting the VM maps the disk again and fixes it. The data in Ceph was never
+damaged.
+
+The trigger happens once per golden snapshot. A student only hits it when
+their VM is running, and mapped on a node, when the first snapshot or clone of
+a VM disk happens on a fresh cluster. This role makes that first snapshot
+happen at deploy time instead.
+
+== What it does
+
+. Waits for the `rhel9` DataSource and finds its golden `VolumeSnapshot`
+. Creates a probe volume as a clone of that snapshot (immediate binding, no
+  pod needed)
+. Takes a `VolumeSnapshot` of the probe volume, which makes ceph-csi flatten
+  the golden image's backing volume
+. Records a marker `ConfigMap` so reruns are no-ops
+
+The cleanup role waits out the remaining settle time, deletes the probe
+snapshot and volume, and marks the ConfigMap `done`.
+
+Both roles are best effort. They never fail a deployment.
+
+== Variables
+
+[cols="1,1,3" options="header"]
+|===
+| Variable | Default | Description
+
+| `ocp4_workload_virtualization_golden_flatten_enable`
+| `true`
+| Set to `false` to skip the pre-flatten.
+
+| `ocp4_workload_virtualization_golden_flatten_datasource`
+| `rhel9`
+| Golden image DataSource the student VMs boot from.
+
+| `ocp4_workload_virtualization_golden_flatten_namespace`
+| `openshift-virtualization-os-images`
+| Namespace of the DataSource and its golden VolumeSnapshot.
+
+| `ocp4_workload_virtualization_golden_flatten_storage_class`
+| `ocs-external-storagecluster-ceph-rbd-immediate`
+| Class for the probe volume. Must bind immediately.
+
+| `ocp4_workload_virtualization_golden_flatten_snapshot_class`
+| `ocs-external-storagecluster-rbdplugin-snapclass`
+| Snapshot class for the probe snapshot.
+
+| `ocp4_workload_virtualization_golden_flatten_wait_retries`
+| `30`
+| How many times to check that the DataSource is Ready before giving up. With
+the delay below this is a 5 minute wait.
+
+| `ocp4_workload_virtualization_golden_flatten_wait_delay`
+| `10`
+| Seconds between those checks.
+
+| `ocp4_workload_virtualization_golden_flatten_settle_seconds`
+| `300`
+| Minimum time between starting the flatten and removing the probe objects.
+|===
+
+== Limits
+
+* Only snapshot based golden images are handled. A PVC format golden image has
+  no snapshot clone chain, so the role skips it.
+* If the golden image is re-imported later (the DataImportCron schedule picks
+  up a new digest), the new golden snapshot is unflattened again. Rerunning
+  the role handles it, because the marker records the snapshot name.
+
+== How to check a cluster by hand
+
+Read a few bytes of a file that came from the golden image through the live
+disk of a running VM. Zeros where the file has data means a stale mapping.
+Compare with a read of the same volume from another node, which sees correct
+data. The kernel's view of the parent chain is in
+`/sys/bus/rbd/devices/<n>/parent` on the node: a stale mapping still lists an
+ancestor whose `image_name` is `(unknown)`.

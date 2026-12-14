@@ -1,0 +1,33 @@
+---
+- name: Wait for the golden image DataSource to be Ready
+  kubernetes.core.k8s_info:
+    api_version: cdi.kubevirt.io/v1beta1
+    kind: DataSource
+    name: "{{ ocp4_workload_virtualization_golden_flatten_datasource }}"
+    namespace: "{{ ocp4_workload_virtualization_golden_flatten_namespace }}"
+  register: r_gf_ds
+  retries: "{{ ocp4_workload_virtualization_golden_flatten_wait_retries }}"
+  delay: "{{ ocp4_workload_virtualization_golden_flatten_wait_delay }}"
+  until:
+  - r_gf_ds is succeeded
+  - r_gf_ds.resources | default([]) | length > 0
+  - >-
+    r_gf_ds.resources[0].status.conditions | default([])
+    | selectattr('type', 'equalto', 'Ready')
+    | selectattr('status', 'equalto', 'True') | list | length > 0
+
+- name: Work out the golden snapshot name
+  ansible.builtin.set_fact:
+    _gf_snapshot: "{{ r_gf_ds.resources[0].status.source.snapshot.name | default('') }}"
+
+- name: Nothing to flatten when the golden image is not snapshot based
+  when: _gf_snapshot | length == 0
+  ansible.builtin.debug:
+    msg: >-
+      DataSource {{ ocp4_workload_virtualization_golden_flatten_datasource }}
+      is not snapshot based, so there is no snapshot clone chain to flatten.
+      Skipping.
+
+- name: Flatten the snapshot based golden image
+  when: _gf_snapshot | length > 0
+  ansible.builtin.include_tasks: trigger.yml

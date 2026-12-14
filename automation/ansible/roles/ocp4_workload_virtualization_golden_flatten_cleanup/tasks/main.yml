@@ -1,0 +1,9 @@
+---
+- name: Running workload provision tasks
+  when: ACTION == "provision"
+  ansible.builtin.include_tasks: workload.yml
+
+- name: Skip golden image pre-flatten cleanup on destroy
+  when: ACTION == "destroy"
+  ansible.builtin.debug:
+    msg: "Skipping golden image pre-flatten cleanup on destroy"

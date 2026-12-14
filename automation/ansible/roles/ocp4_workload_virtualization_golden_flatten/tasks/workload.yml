@@ -1,0 +1,16 @@
+---
+# Best effort by design. This role exists to prevent a rare failure inside a
+# student's VM, so a problem here must never fail the deployment.
+- name: Pre-flatten the golden image (best effort)
+  when: ocp4_workload_virtualization_golden_flatten_enable | bool
+  block:
+    - name: Run the pre-flatten
+      ansible.builtin.include_tasks: flatten.yml
+  rescue:
+    - name: Report that the pre-flatten did not complete
+      ansible.builtin.debug:
+        msg: >-
+          Golden image pre-flatten did not complete
+          ({{ ansible_failed_result.msg | default('unknown error') }}).
+          The deployment continues. See the role readme for the manual
+          workaround and for what this protects against.

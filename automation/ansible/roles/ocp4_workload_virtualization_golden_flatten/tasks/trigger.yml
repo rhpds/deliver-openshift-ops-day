@@ -1,0 +1,129 @@
+---
+# Snapshotting a volume that was cloned from the golden snapshot is exactly
+# what makes ceph-csi flatten the golden snapshot's backing image (its soft
+# clone depth limit is 1). Doing that here, before any student VM exists,
+# means nobody has the disk mapped while the chain changes underneath them.
+- name: Read the marker from a previous run
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: ConfigMap
+    name: "{{ ocp4_workload_virtualization_golden_flatten_marker_name }}"
+    namespace: "{{ ocp4_workload_virtualization_golden_flatten_namespace }}"
+  register: r_gf_marker
+
+- name: Work out whether this golden snapshot was already handled
+  ansible.builtin.set_fact:
+    _gf_already_done: >-
+      {{ (r_gf_marker.resources | default([]) | length > 0)
+      and (r_gf_marker.resources[0].data.snapshot | default('') == _gf_snapshot) }}
+
+- name: Say so when there is nothing to do
+  when: _gf_already_done | bool
+  ansible.builtin.debug:
+    msg: "Golden snapshot {{ _gf_snapshot }} was already pre-flattened. Skipping."
+
+- name: Pre-flatten the golden snapshot
+  when: not (_gf_already_done | bool)
+  block:
+    - name: Read the golden VolumeSnapshot
+      kubernetes.core.k8s_info:
+        api_version: snapshot.storage.k8s.io/v1
+        kind: VolumeSnapshot
+        name: "{{ _gf_snapshot }}"
+        namespace: "{{ ocp4_workload_virtualization_golden_flatten_namespace }}"
+      register: r_gf_snap
+      failed_when: r_gf_snap.resources | default([]) | length == 0
+
+    - name: Read the snapshot content for its source volume mode
+      kubernetes.core.k8s_info:
+        api_version: snapshot.storage.k8s.io/v1
+        kind: VolumeSnapshotContent
+        name: "{{ r_gf_snap.resources[0].status.boundVolumeSnapshotContentName }}"
+      register: r_gf_content
+
+    - name: Work out the size and volume mode for the probe volume
+      ansible.builtin.set_fact:
+        _gf_size: "{{ r_gf_snap.resources[0].status.restoreSize | default('30Gi') }}"
+        _gf_mode: "{{ r_gf_content.resources[0].spec.sourceVolumeMode | default('Block') }}"
+
+    - name: Create the probe volume as a clone of the golden snapshot
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata:
+            name: "{{ ocp4_workload_virtualization_golden_flatten_probe_name }}"
+            namespace: "{{ ocp4_workload_virtualization_golden_flatten_namespace }}"
+            labels:
+              app.kubernetes.io/managed-by: ops-day-golden-flatten
+          spec:
+            storageClassName: "{{ ocp4_workload_virtualization_golden_flatten_storage_class }}"
+            volumeMode: "{{ _gf_mode }}"
+            accessModes:
+            - ReadWriteOnce
+            resources:
+              requests:
+                storage: "{{ _gf_size }}"
+            dataSource:
+              apiGroup: snapshot.storage.k8s.io
+              kind: VolumeSnapshot
+              name: "{{ _gf_snapshot }}"
+
+    - name: Wait for the probe volume to bind
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: PersistentVolumeClaim
+        name: "{{ ocp4_workload_virtualization_golden_flatten_probe_name }}"
+        namespace: "{{ ocp4_workload_virtualization_golden_flatten_namespace }}"
+      register: r_gf_pvc
+      retries: 60
+      delay: 5
+      until:
+      - r_gf_pvc is succeeded
+      - r_gf_pvc.resources | default([]) | length > 0
+      - r_gf_pvc.resources[0].status.phase | default('') == 'Bound'
+
+    - name: Snapshot the probe volume (this makes ceph-csi flatten the golden image)
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: snapshot.storage.k8s.io/v1
+          kind: VolumeSnapshot
+          metadata:
+            name: "{{ ocp4_workload_virtualization_golden_flatten_probe_name }}"
+            namespace: "{{ ocp4_workload_virtualization_golden_flatten_namespace }}"
+            labels:
+              app.kubernetes.io/managed-by: ops-day-golden-flatten
+          spec:
+            volumeSnapshotClassName: "{{ ocp4_workload_virtualization_golden_flatten_snapshot_class }}"
+            source:
+              persistentVolumeClaimName: "{{ ocp4_workload_virtualization_golden_flatten_probe_name }}"
+
+    - name: Wait for the probe snapshot to be ready
+      kubernetes.core.k8s_info:
+        api_version: snapshot.storage.k8s.io/v1
+        kind: VolumeSnapshot
+        name: "{{ ocp4_workload_virtualization_golden_flatten_probe_name }}"
+        namespace: "{{ ocp4_workload_virtualization_golden_flatten_namespace }}"
+      register: r_gf_probe_snap
+      retries: 60
+      delay: 5
+      until:
+      - r_gf_probe_snap is succeeded
+      - r_gf_probe_snap.resources | default([]) | length > 0
+      - r_gf_probe_snap.resources[0].status.readyToUse | default(false) | bool
+
+    - name: Record the marker so the cleanup role knows when the flatten was started
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: "{{ ocp4_workload_virtualization_golden_flatten_marker_name }}"
+            namespace: "{{ ocp4_workload_virtualization_golden_flatten_namespace }}"
+          data:
+            snapshot: "{{ _gf_snapshot }}"
+            state: triggered
+            triggeredEpoch: "{{ lookup('pipe', 'date -u +%s') }}"
