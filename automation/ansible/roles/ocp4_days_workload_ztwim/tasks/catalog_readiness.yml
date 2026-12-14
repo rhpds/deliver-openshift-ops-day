@@ -1,0 +1,76 @@
+---
+- name: Prepare and verify the ZTWIM catalog before creating a Subscription
+  block:
+    - name: Ensure the pinned snapshot CatalogSource exists
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: operators.coreos.com/v1alpha1
+          kind: CatalogSource
+          metadata:
+            name: "{{ ocp4_days_workload_ztwim_catalogsource_name }}"
+            namespace: "{{ ocp4_days_workload_ztwim_catalogsource_namespace }}"
+          spec:
+            sourceType: grpc
+            image: "{{ ocp4_days_workload_ztwim_catalog_snapshot_image }}:{{ ocp4_days_workload_ztwim_catalog_snapshot_image_tag }}"
+            displayName: "{{ ocp4_days_workload_ztwim_catalogsource_name }}"
+            publisher: Red Hat AgnosticD
+            priority: -500
+
+    - name: Wait for OLM to connect to the snapshot catalog
+      kubernetes.core.k8s_info:
+        api_version: operators.coreos.com/v1alpha1
+        kind: CatalogSource
+        name: "{{ ocp4_days_workload_ztwim_catalogsource_name }}"
+        namespace: "{{ ocp4_days_workload_ztwim_catalogsource_namespace }}"
+      register: _ztwim_catalog
+      until: >-
+        ((_ztwim_catalog.resources | default([]) | first | default({})).get('status', {})
+        .get('connectionState', {}).get('lastObservedState', 'UNKNOWN')) == 'READY'
+      retries: "{{ ocp4_days_workload_ztwim_catalog_readiness_retries | default(30) }}"
+      delay: "{{ ocp4_days_workload_ztwim_catalog_readiness_delay | default(5) }}"
+
+    - name: Wait for a ready endpoint behind the snapshot catalog service
+      kubernetes.core.k8s_info:
+        api_version: discovery.k8s.io/v1
+        kind: EndpointSlice
+        namespace: "{{ ocp4_days_workload_ztwim_catalogsource_namespace }}"
+        label_selectors:
+          - "kubernetes.io/service-name={{ ocp4_days_workload_ztwim_catalogsource_name }}"
+      register: _ztwim_catalog_endpoints
+      until: >-
+        (_ztwim_catalog_endpoints.resources | default([]) | map(attribute='endpoints', default=[])
+        | flatten | map(attribute='conditions', default={}) | selectattr('ready', 'defined')
+        | selectattr('ready', 'equalto', true) | list | length) > 0
+      retries: "{{ ocp4_days_workload_ztwim_catalog_readiness_retries | default(30) }}"
+      delay: "{{ ocp4_days_workload_ztwim_catalog_readiness_delay | default(5) }}"
+  rescue:
+    - name: Collect snapshot registry pod status for the failure report
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Pod
+        namespace: "{{ ocp4_days_workload_ztwim_catalogsource_namespace }}"
+        label_selectors:
+          - "olm.catalogSource={{ ocp4_days_workload_ztwim_catalogsource_name }}"
+      register: _ztwim_catalog_pods
+      ignore_errors: true
+
+    - name: Report which node hosted each catalog pod and what happened
+      ansible.builtin.debug:
+        msg:
+          pod: "{{ item.metadata.name }}"
+          node: "{{ item.spec.nodeName | default('not scheduled') }}"
+          phase: "{{ item.status.phase | default('unknown') }}"
+          reason: "{{ item.status.reason | default('') }}"
+          message: "{{ item.status.message | default('') }}"
+      loop: "{{ _ztwim_catalog_pods.resources | default([]) }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+
+    - name: Stop before creating a Subscription against an unhealthy catalog
+      ansible.builtin.fail:
+        msg: >-
+          ZTWIM snapshot catalog {{ ocp4_days_workload_ztwim_catalogsource_namespace }}/{{ ocp4_days_workload_ztwim_catalogsource_name }}
+          did not become usable at '{{ ansible_failed_task.name }}':
+          {{ ansible_failed_result.msg | default('see preceding catalog and pod diagnostics') }}.
+          The installer was not run.
