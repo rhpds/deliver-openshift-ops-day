@@ -1,10 +1,13 @@
 ---
+- name: Work out which images to prefetch
+  ansible.builtin.include_tasks: resolve.yml
+
 - name: Apply image prefetch DaemonSet
   kubernetes.core.k8s:
     state: present
     namespace: "{{ ocp4_workload_image_prefetch_namespace }}"
     definition: "{{ lookup('template', 'image_prefetch_daemonset.yml.j2') | from_yaml }}"
-  when: ocp4_workload_image_prefetch_images | length > 0
+  when: _ip_images | length > 0
 
 - name: Wait for image prefetch DaemonSet to be scheduled on all matching nodes
   kubernetes.core.k8s_info:
@@ -19,8 +22,11 @@
   retries: 30
   delay: 10
   ignore_errors: true
-  when: ocp4_workload_image_prefetch_images | length > 0
+  when: _ip_images | length > 0
 
+# imageID is set to an empty string while a container is still waiting for its
+# image, so an empty value must not count as pulled.
+#
 # The prefetch DaemonSet's containers only need to pull the real workload
 # images, not run them, so the template overrides each container's command to
 # `sleep infinity`. containerStatuses[].imageID is populated as soon as the
@@ -47,11 +53,12 @@
   - (ocp4_workload_image_prefetch_pod_info.resources
       | map(attribute='status.containerStatuses', default=[])
       | map('selectattr', 'imageID', 'defined')
+      | map('selectattr', 'imageID', 'ne', '')
       | map('list')
       | map('length')
       | sum)
     == ((ocp4_workload_image_prefetch_ds_info.resources[0].status.desiredNumberScheduled | default(0))
-        * (ocp4_workload_image_prefetch_images | length))
+        * (_ip_images | length))
   retries: 60
   delay: 20
   # Non-fatal: the dependent workload (e.g. the agentic OLS Deployment)
@@ -59,7 +66,7 @@
   # background regardless of this task's outcome, so a slow or incomplete
   # prefetch should never be worse than no prefetch at all.
   ignore_errors: true
-  when: ocp4_workload_image_prefetch_images | length > 0
+  when: _ip_images | length > 0
 
 # Leave this as the last task in the playbook.
 # --------------------------------------------

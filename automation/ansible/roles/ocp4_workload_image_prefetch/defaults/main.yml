@@ -20,3 +20,22 @@ ocp4_workload_image_prefetch_node_selector: {}
 # successfully is irrelevant since the pull itself already completed by
 # the time a container attempts to start.
 ocp4_workload_image_prefetch_images: []
+
+# Operators whose images should be pre-pulled, without hard-coding digests.
+# The images are read from the operator's PackageManifest relatedImages for the
+# catalog and channel the later Subscription will use, so they match what the
+# operator deploys. Each entry:
+#
+#   - name: lightspeed-operator          # package name
+#     catalog: redhat-operators          # CatalogSource the Subscription uses
+#     channel: stable
+#     image_match: [rhokp, lightspeed-service-api, dataverse-exporter]
+#
+# image_match lists substrings; only relatedImages containing one of them (and
+# pinned by digest) are pulled. These are added to
+# ocp4_workload_image_prefetch_images. If the lookup fails, the static list is
+# used on its own and the deployment continues.
+ocp4_workload_image_prefetch_operator_packages: []
+ocp4_workload_image_prefetch_catalog_namespace: openshift-marketplace
+ocp4_workload_image_prefetch_resolve_retries: 12
+ocp4_workload_image_prefetch_resolve_delay: 10

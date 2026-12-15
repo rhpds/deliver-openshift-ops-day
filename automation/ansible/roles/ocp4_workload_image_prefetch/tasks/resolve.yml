@@ -1,0 +1,62 @@
+---
+# Works out the effective image list: the static list plus the images named by
+# the operator PackageManifests. Never fails the deployment, because a prefetch
+# that finds fewer images is better than no deployment.
+- name: Start from the static image list
+  ansible.builtin.set_fact:
+    _ip_images: "{{ ocp4_workload_image_prefetch_images }}"
+    _ip_resolved: []
+
+- name: Add images from operator PackageManifests (best effort)
+  when: ocp4_workload_image_prefetch_operator_packages | length > 0
+  block:
+    - name: Read the PackageManifests
+      kubernetes.core.k8s_info:
+        api_version: packages.operators.coreos.com/v1
+        kind: PackageManifest
+        namespace: "{{ ocp4_workload_image_prefetch_catalog_namespace }}"
+        label_selectors:
+          - "catalog={{ item.catalog }}"
+      loop: "{{ ocp4_workload_image_prefetch_operator_packages }}"
+      loop_control:
+        label: "{{ item.catalog }}/{{ item.name }}"
+      register: r_ip_pm
+      retries: "{{ ocp4_workload_image_prefetch_resolve_retries }}"
+      delay: "{{ ocp4_workload_image_prefetch_resolve_delay }}"
+      until: >-
+        r_ip_pm is succeeded and
+        (r_ip_pm.resources | default([])
+         | selectattr('metadata.name', 'equalto', item.name) | list | length) > 0
+
+    - name: Pick the related images for the channel
+      ansible.builtin.set_fact:
+        _ip_resolved: >-
+          {{ _ip_resolved + (
+               r_ip_pm.results[idx].resources
+               | selectattr('metadata.name', 'equalto', pkg.name)
+               | map(attribute='status.channels') | first | default([])
+               | selectattr('name', 'equalto', pkg.channel)
+               | map(attribute='currentCSVDesc.relatedImages') | first | default([])
+               | select('search', '@sha256:')
+               | select('search', pkg.image_match | join('|'))
+               | list) }}
+      loop: "{{ ocp4_workload_image_prefetch_operator_packages }}"
+      loop_control:
+        loop_var: pkg
+        index_var: idx
+        label: "{{ pkg.catalog }}/{{ pkg.name }}"
+
+    - name: Merge with the static list
+      ansible.builtin.set_fact:
+        _ip_images: "{{ (ocp4_workload_image_prefetch_images + _ip_resolved) | unique }}"
+
+    - name: Report what will be pre-pulled
+      ansible.builtin.debug:
+        msg: "Prefetching {{ _ip_images | length }} images ({{ _ip_resolved | length }} from operator packages)"
+  rescue:
+    - name: Report that the operator lookup did not complete
+      ansible.builtin.debug:
+        msg: >-
+          Could not read images from the operator PackageManifests
+          ({{ ansible_failed_result.msg | default('unknown error') }}).
+          Prefetching the static list only.
