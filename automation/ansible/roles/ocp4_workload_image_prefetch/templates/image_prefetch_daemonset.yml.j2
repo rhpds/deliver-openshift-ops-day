@@ -18,7 +18,7 @@ spec:
       - operator: Exists
       terminationGracePeriodSeconds: 1
       containers:
-{% for image in ocp4_workload_image_prefetch_images %}
+{% for image in _ip_images %}
       - name: prefetch-{{ loop.index }}
         image: "{{ image }}"
         imagePullPolicy: IfNotPresent
