@@ -24,6 +24,9 @@
   ignore_errors: true
   when: _ip_images | length > 0
 
+# imageID is set to an empty string while a container is still waiting for its
+# image, so an empty value must not count as pulled.
+#
 # The prefetch DaemonSet's containers only need to pull the real workload
 # images, not run them, so the template overrides each container's command to
 # `sleep infinity`. containerStatuses[].imageID is populated as soon as the
@@ -50,6 +53,7 @@
   - (ocp4_workload_image_prefetch_pod_info.resources
       | map(attribute='status.containerStatuses', default=[])
       | map('selectattr', 'imageID', 'defined')
+      | map('selectattr', 'imageID', 'ne', '')
       | map('list')
       | map('length')
       | sum)
