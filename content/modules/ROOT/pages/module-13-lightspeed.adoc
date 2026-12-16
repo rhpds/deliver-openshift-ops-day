@@ -314,6 +314,8 @@ NOTE: If verification fails, the run transitions to _Escalating_ instead, creati
 
 Now, navigate to **Observe** → **Alerting** and keep the project dropdown on **`critical`**. The `PodDisruptionBudgetLimit` critical alert for `critical-service-pdb` should no longer appear in the firing list.
 
+image::ols-alert-cleared.png[No firing alerts in the critical project, link=self, window=blank]
+
 NOTE: The unrelated `PodDisruptionBudgetLimit` alert in the `openshift-cluster-observability-operator` project will still be firing under **All projects**. That one is a platform leftover and is expected to remain.
 
 == Summary & Cleanup
