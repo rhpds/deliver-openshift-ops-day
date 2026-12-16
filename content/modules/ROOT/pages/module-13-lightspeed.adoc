@@ -186,7 +186,7 @@ Start by confirming the demo alert is firing. Navigate to **Observe** → **Aler
 
 NOTE: If you switch to **All projects** you will see a second `PodDisruptionBudgetLimit` critical alert for `obo-prometheus-operator-admission-webhook` in the `openshift-cluster-observability-operator` project, plus several `PodDisruptionBudgetAtLimit` warnings. Those come from platform operators and exist on every cluster in this lab. This module only uses the alert in the `critical` project, so leave the project dropdown on `critical` throughout.
 
-image::ols-alert.png[Critical alert firing in the cluster, link=self, window=blank]
+image::ols-alert.png[PodDisruptionBudgetLimit critical alert firing in the critical project, link=self, window=blank]
 
 Open the OpenShift Lightspeed chat and click **Clear chat** (the trash can icon) to start fresh. Then select **Troubleshooting** mode from the mode selector in the message box:
 
