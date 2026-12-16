@@ -292,7 +292,9 @@ As mentioned before, _Analysis_ and _Execution_ are set to _Manual_, meaning you
 
 Do not change this configuration. Navigate back to the **Agentic Runs** → **Agentic Runs** view. 
 
-Click on the Agentic Run related to the previous issue, named `poddisruptionbudgetlimit-critical`, to open the detail view.
+The adapter creates an _AgenticRun_ for every critical alert, so you will see several. Click on the one for this exercise, named `poddisruptionbudgetlimit-critical` (the alert in the `critical` project, whose _Request_ text starts with `Namespace: critical`), to open the detail view.
+
+NOTE: Runs such as `poddisruption-openshift-cluster-observability-operator` and `searchpvcnotpresentcritical` come from the platform alerts described earlier. They are not part of this exercise; do not approve them.
 
 image::ols-agentic-run.png[PodDisruptionBudgetLimit Agentic Run details, link=self, window=blank]
 
@@ -310,7 +312,9 @@ image::ols-execution-logs.png[Execution logs in Agentic OpenShift Lightspeed, li
 +
 NOTE: If verification fails, the run transitions to _Escalating_ instead, creating a record of what the agent could not complete for human review.
 
-Now, navigate to **Observe** → **Alerting** and switch to **All projects**. The `PodDisruptionBudgetLimit` critical alert should no longer appear in the firing list.
+Now, navigate to **Observe** → **Alerting** and keep the project dropdown on **`critical`**. The `PodDisruptionBudgetLimit` critical alert for `critical-service-pdb` should no longer appear in the firing list.
+
+NOTE: The unrelated `PodDisruptionBudgetLimit` alert in the `openshift-cluster-observability-operator` project will still be firing under **All projects**. That one is a platform leftover and is expected to remain.
 
 == Summary & Cleanup
 
