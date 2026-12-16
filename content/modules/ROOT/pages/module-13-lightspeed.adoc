@@ -182,7 +182,9 @@ The pod has been created and is running in your cluster. Everything in natural l
 
 Rather than telling OpenShift Lightspeed which specific resources to check, you can switch to Troubleshooting mode and let it autonomously investigate issues for you. In this mode, the assistant proactively queries Kubernetes resource state, retrieves pod logs, and correlates Prometheus metrics — all within a single conversational turn, without you having to guide each step.
 
-Start by confirming there is a critical alert firing in the cluster. Navigate to **Observe** → **Alerting** in the OpenShift console and switch to **All projects** in the project dropdown. You should see a `PodDisruptionBudgetLimit` critical alert firing, alongside other Warning and Info alerts:
+Start by confirming the demo alert is firing. Navigate to **Observe** → **Alerting** in the OpenShift console and switch to the **`critical`** project in the project dropdown. You should see a `PodDisruptionBudgetLimit` critical alert firing for `critical-service-pdb`:
+
+NOTE: If you switch to **All projects** you will see a second `PodDisruptionBudgetLimit` critical alert for `obo-prometheus-operator-admission-webhook` in the `openshift-cluster-observability-operator` project, plus several `PodDisruptionBudgetAtLimit` warnings. Those come from platform operators and exist on every cluster in this lab. This module only uses the alert in the `critical` project, so leave the project dropdown on `critical` throughout.
 
 image::ols-alert.png[Critical alert firing in the cluster, link=self, window=blank]
 
