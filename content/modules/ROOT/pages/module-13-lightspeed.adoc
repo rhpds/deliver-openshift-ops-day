@@ -314,8 +314,6 @@ Now, navigate to **Observe** → **Alerting** and keep the project dropdown on *
 
 image::ols-alert-cleared.png[No firing alerts in the critical project, link=self, window=blank]
 
-NOTE: The unrelated `PodDisruptionBudgetLimit` alert in the `openshift-cluster-observability-operator` project will still be firing under **All projects**. That one is a platform leftover and is expected to remain.
-
 == Summary & Cleanup
 
 OpenShift Lightspeed brings AI assistance directly into the OpenShift console. It helps platform engineers diagnose issues faster, manage workloads through natural language, and let autonomous agents handle alert remediation — reducing time-to-resolution without requiring step-by-step CLI work.
