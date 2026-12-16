@@ -292,9 +292,7 @@ As mentioned before, _Analysis_ and _Execution_ are set to _Manual_, meaning you
 
 Do not change this configuration. Navigate back to the **Agentic Runs** → **Agentic Runs** view. 
 
-The adapter creates an _AgenticRun_ for every critical alert, so you will see several. Click on the one for this exercise, named `poddisruptionbudgetlimit-critical` (the alert in the `critical` project, whose _Request_ text starts with `Namespace: critical`), to open the detail view.
-
-NOTE: Runs such as `poddisruption-openshift-cluster-observability-operator` and `searchpvcnotpresentcritical` come from the platform alerts described earlier. They are not part of this exercise; do not approve them.
+Click on the Agentic Run related to the previous issue, named `poddisruptionbudgetlimit-critical`, to open the detail view.
 
 image::ols-agentic-run.png[PodDisruptionBudgetLimit Agentic Run details, link=self, window=blank]
 
